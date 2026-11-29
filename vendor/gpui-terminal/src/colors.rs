@@ -361,7 +361,9 @@ impl ColorPalette {
             }
             Color::Indexed(idx) => {
                 // 256-color mode
-                self.extended_colors[idx as usize]
+                colors[idx as usize]
+                    .map(rgb_to_hsla)
+                    .unwrap_or(self.extended_colors[idx as usize])
             }
         }
     }

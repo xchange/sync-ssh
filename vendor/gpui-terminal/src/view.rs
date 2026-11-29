@@ -420,6 +420,7 @@ pub struct TerminalView {
     state: TerminalState,
     geometry: Rc<Cell<Geometry>>,
     selecting: bool,
+    copy_on_select: bool,
     marked: String,
     scroll_remainder: f32,
     input_enabled: bool,
@@ -607,6 +608,7 @@ impl TerminalView {
             state,
             geometry: Rc::new(Cell::new(Geometry::default())),
             selecting: false,
+            copy_on_select: false,
             marked: String::new(),
             scroll_remainder: 0.0,
             input_enabled: true,
@@ -877,6 +879,11 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Copy a completed mouse selection to the system clipboard. Disabled by default.
+    pub fn set_copy_on_select(&mut self, enabled: bool) {
+        self.copy_on_select = enabled;
+    }
+
     fn send_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if !self.input_enabled {
             return;
@@ -971,8 +978,16 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        if !self.selecting
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input_enabled {
+            return;
+        }
+        if self.selecting && event.button == MouseButton::Left {
+            self.selecting = false;
+            if let Some(text) = self.state.completed_selection_text(self.copy_on_select) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        } else if !self.selecting
             && !event.modifiers.shift
             && self.state.mode().intersects(TermMode::MOUSE_MODE)
         {
@@ -987,7 +1002,6 @@ impl TerminalView {
                 event.modifiers,
             );
         }
-        self.selecting = false;
     }
 
     fn report_mouse(
@@ -1119,10 +1133,14 @@ impl TerminalView {
         // Process terminal events (from alacritty event proxy)
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                TerminalEvent::PtyWrite(data) => {
-                    let mut writer = self.stdin_writer.lock();
-                    let _ = writer.write_all(data.as_bytes());
-                    let _ = writer.flush();
+                TerminalEvent::PtyWrite(data) => self.write_pty_response(&data),
+                TerminalEvent::ColorRequest(request) => {
+                    let reply = self
+                        .state
+                        .with_term(|term| request.reply(&self.config.colors, term.colors()));
+                    if let Some(reply) = reply {
+                        self.write_pty_response(&reply);
+                    }
                 }
                 TerminalEvent::Wakeup => {
                     // Terminal has new content - already handled by async task
@@ -1153,6 +1171,12 @@ impl TerminalView {
                 }
             }
         }
+    }
+
+    fn write_pty_response(&self, data: &str) {
+        let mut writer = self.stdin_writer.lock();
+        let _ = writer.write_all(data.as_bytes());
+        let _ = writer.flush();
     }
 
     /// Get the current terminal dimensions.

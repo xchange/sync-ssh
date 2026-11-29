@@ -14,7 +14,9 @@ pub use sftp::{
     BatchProgress, BatchReport, JobResult, RemoteDirectory, RemoteEntry, RemoteEntryKind,
     ResumeStore, SftpError, SftpHandle, SftpOperation, TransferJob, TransferProgress,
 };
-pub use ssh::{connect_ssh, SshAuth, SshConfig};
+pub use ssh::{
+    connect_ssh, connect_ssh_with_progress, SshAuth, SshConfig, SshConnectError, SshConnectStage,
+};
 pub use tunnel::{TunnelError, TunnelHandle, TunnelKind, TunnelSpec, TunnelState, TunnelStatus};
 pub use zmodem::{with_zmodem, ZmodemDirection, ZmodemEvent, ZmodemHandle, ZmodemSummary};
 
@@ -103,6 +105,8 @@ pub enum SessionError {
     Authentication,
     #[error("SSH connection timed out after 20 seconds")]
     Timeout,
+    #[error("SSH connection cancelled")]
+    Cancelled,
     #[error("Invalid SSH configuration: {0}")]
     InvalidConfig(String),
     #[error("SSH transport: {0}")]

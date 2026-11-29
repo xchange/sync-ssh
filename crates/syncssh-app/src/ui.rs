@@ -28,7 +28,10 @@ use syncssh_session::{
 };
 use zeroize::Zeroizing;
 
+mod connection;
+mod connection_view;
 mod workspace_layout;
+use connection_view::{AttemptState, ConnectionAttempt};
 use gpui_component::resizable::{resizable_panel, ResizablePanelGroup, ResizableState};
 use workspace_layout::{LayoutNode, SplitDirection, Workspace, MAX_PANES};
 
@@ -60,8 +63,7 @@ struct Tab {
     remote: bool,
     profile_id: Option<String>,
     connection_identity: Option<Vec<(String, u16, String)>>,
-    pane: Entity<TerminalPane>,
-    _pane_subscription: Subscription,
+    content: TabContent,
     sftp: Option<SftpHandle>,
     files: Option<Entity<SftpPane>>,
     files_visible: bool,
@@ -78,13 +80,77 @@ struct Tab {
     reconnect_notice: Option<String>,
     auto_reconnect: bool,
 }
+
+enum TabContent {
+    Connection(ConnectionAttempt),
+    Terminal {
+        pane: Entity<TerminalPane>,
+        _subscription: Subscription,
+    },
+}
+
+impl Tab {
+    fn new(id: u64, title: String, profile_id: Option<String>, content: TabContent) -> Self {
+        Self {
+            id,
+            title,
+            remote: profile_id.is_some(),
+            profile_id,
+            content,
+            connection_identity: None,
+            sftp: None,
+            files: None,
+            files_visible: false,
+            tunnel_handle: None,
+            tunnel_pane: None,
+            _tunnel_subscription: None,
+            tunnels_visible: false,
+            monitor: None,
+            session_state: None,
+            reconnecting: false,
+            generation: 0,
+            retry_count: 0,
+            retry_at: None,
+            reconnect_notice: None,
+            auto_reconnect: false,
+        }
+    }
+
+    fn terminal(&self) -> Option<&Entity<TerminalPane>> {
+        match &self.content {
+            TabContent::Terminal { pane, .. } => Some(pane),
+            TabContent::Connection(_) => None,
+        }
+    }
+
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.content {
+            TabContent::Terminal { pane, .. } => pane.focus_handle(cx),
+            TabContent::Connection(attempt) => attempt.focus.clone(),
+        }
+    }
+
+    fn icon(&self) -> &'static str {
+        match &self.content {
+            TabContent::Connection(attempt) => match attempt.state {
+                AttemptState::Connecting => "…",
+                AttemptState::Verify(_) => "?",
+                AttemptState::Failed(_) => "!",
+            },
+            _ if self.reconnecting => "↻",
+            _ if !self.remote => "⌘",
+            _ if self.session_state == Some(SessionStatus::Connected) => "↗",
+            _ => "○",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum Panel {
     Settings,
     Unlock,
     Server,
     ChangePassword,
-    Trust,
     Delete,
 }
 struct Field {
@@ -137,8 +203,7 @@ enum Outcome {
     Saved(VaultData, String),
     BackupSaved(VaultData, BackupProvider, String, Option<String>),
     PasswordChanged(VaultData, Zeroizing<String>),
-    Connected(TerminalIo, String, Option<String>),
-    Challenge(HostKey, SshConfig, String, String),
+    LocalShell(TerminalIo),
     RestoreReady(PendingRestore),
     Restored(VaultData, Zeroizing<String>, Option<VaultStore>),
     LocalMoved(VaultStore),
@@ -174,7 +239,6 @@ pub struct SyncSSH {
     _settings_subscription: Option<Subscription>,
     backup_pane: Option<Entity<BackupPane>>,
     _backup_subscription: Option<Subscription>,
-    trust: Option<(HostKey, SshConfig, String, String)>,
     restore: Option<PendingRestore>,
 }
 
@@ -251,7 +315,6 @@ impl SyncSSH {
             _settings_subscription: None,
             backup_pane: None,
             _backup_subscription: None,
-            trust: None,
             restore: None,
         };
         app.open_panel(Panel::Unlock, window, cx);
@@ -297,28 +360,23 @@ impl SyncSSH {
         if self.busy {
             return;
         }
-        if self.panel == Some(Panel::Trust) && self.trust.is_some() {
-            self.pending_split = None;
-        }
         self.panel = None;
         self.settings_pane = None;
         self._settings_subscription = None;
-        for tab in &self.tabs {
-            tab.pane
-                .update(cx, |pane, cx| pane.set_input_enabled(true, cx));
+        for pane in self.tabs.iter().filter_map(Tab::terminal) {
+            pane.update(cx, |pane, cx| pane.set_input_enabled(true, cx));
         }
         self.fields.clear();
         self.backup_pane = None;
         self._backup_subscription = None;
         self.error = None;
-        self.trust = None;
         self.restore = None;
         self.focus_terminal(window, cx);
         cx.notify();
     }
     fn focus_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get(self.active) {
-            window.focus(&tab.pane.focus_handle(cx));
+            window.focus(&tab.focus_handle(cx));
         }
     }
     fn select_pane(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -373,14 +431,11 @@ impl SyncSSH {
             cx.notify();
             return;
         }
-        self.pending_split = Some((id, direction));
         if let Some(profile_id) = profile_id {
-            self.connect(&profile_id, window, cx);
+            self.open_ssh_tab(&profile_id, Some((id, direction)), window, cx);
         } else {
+            self.pending_split = Some((id, direction));
             self.spawn_local(window, cx);
-        }
-        if !self.busy {
-            self.pending_split = None;
         }
     }
     fn split_profile(
@@ -405,11 +460,7 @@ impl SyncSSH {
             cx.notify();
             return;
         }
-        self.pending_split = Some((target, direction));
-        self.connect(profile_id, window, cx);
-        if !self.busy {
-            self.pending_split = None;
-        }
+        self.open_ssh_tab(profile_id, Some((target, direction)), window, cx);
     }
     fn split_local(
         &mut self,
@@ -539,19 +590,15 @@ impl SyncSSH {
         } else {
             None
         };
-        if let Some((target, _)) = split {
-            ensure!(
-                self.workspaces
-                    .iter()
-                    .any(|w| w.root.contains(target) && w.root.panes().len() < MAX_PANES),
-                "分屏目标已关闭，新的连接已取消。"
-            );
-        }
         let previous_focus = window.focused(cx);
         let preserve_focus = replace
             .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
             .is_some_and(|tab| {
-                !tab.pane.read(cx).contains_focused(window, cx)
+                let pane_focused = match &tab.content {
+                    TabContent::Connection(attempt) => attempt.focus.contains_focused(window, cx),
+                    TabContent::Terminal { pane, .. } => pane.read(cx).contains_focused(window, cx),
+                };
+                !pane_focused
                     && !tab
                         .tunnel_pane
                         .as_ref()
@@ -577,7 +624,7 @@ impl SyncSSH {
             cx.notify();
         });
         pane.update(cx, |pane, cx| {
-            pane.apply_preferences(&self.preferences, cx);
+            pane.apply_preferences(&self.preferences, remote, cx);
             pane.set_input_enabled(self.panel.is_none(), cx);
         });
         let mut tunnel_subscription = None;
@@ -614,28 +661,23 @@ impl SyncSSH {
             tunnels.update(cx, |pane, cx| pane.start_saved_rules(window, cx));
         }
         let mut tab = Tab {
-            id: replace.unwrap_or(self.next_tab_id),
-            title,
-            remote,
-            profile_id,
             connection_identity,
-            pane,
-            _pane_subscription: pane_subscription,
             sftp,
-            files: None,
-            files_visible: false,
             tunnel_handle,
             tunnel_pane,
             _tunnel_subscription: tunnel_subscription,
-            tunnels_visible: false,
             monitor,
             session_state: remote.then_some(SessionStatus::Connected),
-            reconnecting: false,
-            generation: 0,
-            retry_count: 0,
-            retry_at: None,
-            reconnect_notice: None,
             auto_reconnect: options.auto_reconnect,
+            ..Tab::new(
+                replace.unwrap_or(self.next_tab_id),
+                title,
+                profile_id,
+                TabContent::Terminal {
+                    pane,
+                    _subscription: pane_subscription,
+                },
+            )
         };
         if let Some(id) = replace {
             let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
@@ -662,33 +704,16 @@ impl SyncSSH {
             }
             self.tabs[index] = tab;
         } else {
-            let id = tab.id;
-            if let Some((target, direction)) = split {
-                let workspace = self
-                    .workspaces
-                    .iter_mut()
-                    .find(|w| w.root.contains(target))
-                    .expect("validated split target");
-                ensure!(
-                    workspace.root.split(target, id, direction),
-                    "分屏布局已变化，请重试。"
-                );
-                workspace.focused = id;
-                self.split_states
-                    .insert(id, cx.new(|_| ResizableState::default()));
+            self.insert_tab(tab, split, cx)?;
+        }
+        if !self.busy {
+            self.status = if remote {
+                "SSH 会话已连接 · 主机身份已验证"
             } else {
-                self.workspaces.push(Workspace::new(id));
+                "本地会话已就绪"
             }
-            self.next_tab_id = self.next_tab_id.wrapping_add(1);
-            self.tabs.push(tab);
-            self.active = self.tabs.len() - 1;
+            .into();
         }
-        self.status = if remote {
-            "SSH 会话已连接 · 主机身份已验证"
-        } else {
-            "本地会话已就绪"
-        }
-        .into();
         if preserve_focus {
             if let Some(focus) = previous_focus {
                 window.focus(&focus);
@@ -700,6 +725,35 @@ impl SyncSSH {
         } else {
             window.focus(&self.modal_focus);
         }
+        Ok(())
+    }
+
+    fn insert_tab(
+        &mut self,
+        tab: Tab,
+        split: Option<(u64, SplitDirection)>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let id = tab.id;
+        if let Some((target, direction)) = split {
+            let workspace = self
+                .workspaces
+                .iter_mut()
+                .find(|w| w.root.contains(target))
+                .context("分屏目标已关闭，新的连接已取消。")?;
+            ensure!(
+                workspace.root.split(target, id, direction),
+                "分屏布局已变化，请重试。"
+            );
+            workspace.focused = id;
+            self.split_states
+                .insert(id, cx.new(|_| ResizableState::default()));
+        } else {
+            self.workspaces.push(Workspace::new(id));
+        }
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
         Ok(())
     }
     fn poll_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -980,8 +1034,8 @@ impl SyncSSH {
                 }
             }
             SettingsAction::Zmodem => {
-                if let Some(tab) = self.tabs.get(self.active) {
-                    tab.pane.update(cx, |pane, cx| pane.toggle_zmodem_help(cx));
+                if let Some(pane) = self.tabs.get(self.active).and_then(Tab::terminal) {
+                    pane.update(cx, |pane, cx| pane.toggle_zmodem_help(cx));
                 }
             }
             SettingsAction::Sftp => self.toggle_sftp(window, cx),
@@ -1115,7 +1169,10 @@ impl SyncSSH {
         self.error = None;
         match &panel {
             Panel::Settings => {
-                let tab = self.tabs.get(self.active);
+                let tab = self
+                    .tabs
+                    .get(self.active)
+                    .filter(|tab| tab.terminal().is_some());
                 let context = SettingsContext {
                     unlocked: self.master.is_some(),
                     has_terminal: tab.is_some(),
@@ -1157,8 +1214,11 @@ impl SyncSSH {
                             this.preferences_from_disk = true;
                             crate::appearance::apply(preferences.theme, window, cx);
                             for tab in &this.tabs {
-                                tab.pane
-                                    .update(cx, |pane, cx| pane.apply_preferences(preferences, cx));
+                                if let Some(pane) = tab.terminal() {
+                                    pane.update(cx, |pane, cx| {
+                                        pane.apply_preferences(preferences, tab.remote, cx)
+                                    });
+                                }
                             }
                             this.status = "个性化设置已保存并应用".into();
                             this.close_panel(window, cx);
@@ -1272,9 +1332,8 @@ impl SyncSSH {
             }
             _ => {}
         }
-        for tab in &self.tabs {
-            tab.pane
-                .update(cx, |pane, cx| pane.set_input_enabled(false, cx));
+        for pane in self.tabs.iter().filter_map(Tab::terminal) {
+            pane.update(cx, |pane, cx| pane.set_input_enabled(false, cx));
         }
         self.panel = Some(panel);
         if let Some(settings) = &self.settings_pane {
@@ -1442,29 +1501,18 @@ impl SyncSSH {
                                 }
                             }
                         }
-                        Ok(Outcome::Connected(io, title, profile_id)) => {
-                            if let Err(error) =
-                                this.install_connection(None, io, title, profile_id, window, cx)
-                            {
+                        Ok(Outcome::LocalShell(io)) => {
+                            if let Err(error) = this.install_connection(
+                                None,
+                                io,
+                                "本地 Shell".into(),
+                                None,
+                                window,
+                                cx,
+                            ) {
                                 this.status = "终端初始化失败".into();
                                 this.error = Some(error.to_string());
                             }
-                        }
-                        Ok(Outcome::Challenge(key, config, title, profile_id)) => {
-                            if this.pending_split.is_some_and(|(target, _)| {
-                                !this
-                                    .workspaces
-                                    .iter()
-                                    .any(|workspace| workspace.root.contains(target))
-                            }) {
-                                this.pending_split = None;
-                                this.status = "分屏目标已关闭，连接已取消".into();
-                                cx.notify();
-                                return;
-                            }
-                            this.trust = Some((key, config, title, profile_id));
-                            this.open_panel(Panel::Trust, window, cx);
-                            this.status = "等待确认 SSH 主机指纹".into();
                         }
                         Ok(Outcome::RestoreReady(pending)) => {
                             if let Some(backup) = &this.backup_pane {
@@ -1500,13 +1548,7 @@ impl SyncSSH {
     fn spawn_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.job(
             "正在启动本地 Shell…",
-            || {
-                Ok(Outcome::Connected(
-                    local_shell(100, 30)?,
-                    "本地 Shell".into(),
-                    None,
-                ))
-            },
+            || Ok(Outcome::LocalShell(local_shell(100, 30)?)),
             window,
             cx,
         );
@@ -1557,7 +1599,6 @@ impl SyncSSH {
         self.fields.clear();
         self.backup_pane = None;
         self._backup_subscription = None;
-        self.trust = None;
         self.restore = None;
         self.status = "凭据库已锁定 · SSH 会话已关闭".into();
         self.open_panel(Panel::Unlock, window, cx);
@@ -1570,8 +1611,8 @@ impl SyncSSH {
         }
     }
     fn apply_effects(&mut self, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            tab.pane.update(cx, |pane, cx| {
+        for pane in self.tabs.iter().filter_map(Tab::terminal) {
+            pane.update(cx, |pane, cx| {
                 pane.set_effects(self.preferences.effects, cx)
             });
         }
@@ -1740,59 +1781,6 @@ impl SyncSSH {
                 cx.notify();
             }
         }
-    }
-    fn connect(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let Some(profile) = self.data.servers.iter().find(|s| s.id == id) else {
-            return;
-        };
-        let config = match ssh_config(profile) {
-            Ok(config) => config,
-            Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        self.connect_config(
-            config,
-            profile.name.clone(),
-            profile.id.clone(),
-            None,
-            window,
-            cx,
-        );
-    }
-    fn connect_config(
-        &mut self,
-        config: SshConfig,
-        title: String,
-        profile_id: String,
-        trust: Option<HostKey>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let path = self.directory.join("known_hosts.json");
-        self.job(
-            "正在验证主机并建立 SSH 会话…",
-            move || {
-                let mut known = KnownHosts::load(path)?;
-                if let Some(key) = trust {
-                    known.trust(key)?;
-                }
-                match connect_ssh(config.clone(), known, 100, 30) {
-                    Ok(io) => Ok(Outcome::Connected(io, title, Some(profile_id))),
-                    Err(SessionError::UnknownHostKey(key)) => {
-                        Ok(Outcome::Challenge(key, config, title, profile_id))
-                    }
-                    Err(error) => Err(error.into()),
-                }
-            },
-            window,
-            cx,
-        );
     }
     fn backup(
         &mut self,
@@ -2194,8 +2182,10 @@ impl SyncSSH {
                         .border_color(palette.color(0x24344e))
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.color(0x1b2d44)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.connect(&connect_id, window, cx)
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.click_count() == 2 {
+                                this.connect(&connect_id, window, cx);
+                            }
                         }))
                         .child(
                             row()
@@ -2411,11 +2401,6 @@ impl SyncSSH {
                 "更换主密码",
                 "重新加密本地凭据库。本地恢复副本也会重新加密；已有云端快照仍需旧密码解密。",
             ),
-            Panel::Trust => (
-                "VERIFY BEFORE CONNECTING",
-                "确认 SSH 主机身份",
-                "请通过服务器控制台或管理员核对 SHA256 指纹。确认前不会发送登录凭据。",
-            ),
             Panel::Delete => (
                 "REMOVE CONNECTION",
                 "删除这台服务器？",
@@ -2615,51 +2600,6 @@ impl SyncSSH {
                     .label("使用新密码重新加密")
                     .on_click(cx.listener(|this, _, w, cx| this.change_password(w, cx))),
             ),
-            Panel::Trust => {
-                if let Some((key, _, _, _)) = &self.trust {
-                    content = content.child(
-                        column()
-                            .p_4()
-                            .gap_2()
-                            .rounded_lg()
-                            .bg(palette.color(BG))
-                            .child(palette.text(
-                                format!("{}:{} · {}", key.host, key.port, key.algorithm),
-                                0xd6e3f6,
-                                14.,
-                            ))
-                            .child(palette.text(key.fingerprint.clone(), MINT, 12.)),
-                    );
-                }
-                row()
-                    .gap_3()
-                    .child(
-                        Button::new("trust-host")
-                            .primary()
-                            .label("指纹一致，信任并连接")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                if this.busy {
-                                    return;
-                                }
-                                if let Some((key, config, title, profile_id)) = this.trust.take() {
-                                    this.close_panel(w, cx);
-                                    this.connect_config(
-                                        config,
-                                        title,
-                                        profile_id,
-                                        Some(key),
-                                        w,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("reject-host")
-                            .label("取消连接")
-                            .on_click(cx.listener(|this, _, w, cx| this.close_panel(w, cx))),
-                    )
-            }
             Panel::Delete => row().child(
                 Button::new("confirm-delete")
                     .primary()
@@ -2735,17 +2675,10 @@ impl SyncSSH {
                     return div().into_any_element();
                 };
                 let selected = self.tabs.get(self.active).is_some_and(|tab| tab.id == id);
-                let disconnected =
-                    tab.remote && !matches!(tab.session_state, Some(SessionStatus::Connected));
-                let icon = if tab.reconnecting {
-                    "↻"
-                } else if disconnected {
-                    "○"
-                } else if tab.remote {
-                    "↗"
-                } else {
-                    "⌘"
-                };
+                let disconnected = tab
+                    .session_state
+                    .as_ref()
+                    .is_some_and(|state| *state != SessionStatus::Connected);
                 let mut pane = column()
                     .id(("workspace-pane", id))
                     .size_full()
@@ -2787,7 +2720,7 @@ impl SyncSSH {
                                         } else {
                                             MUTED
                                         }))
-                                        .child(format!("{icon} {}", tab.title)),
+                                        .child(format!("{} {}", tab.icon(), tab.title)),
                                 )
                                 .child(
                                     Button::new(("close-pane", id))
@@ -2802,13 +2735,17 @@ impl SyncSSH {
                                 ),
                         );
                 }
+                let content = match &tab.content {
+                    TabContent::Terminal { pane, .. } => pane.clone().into_any_element(),
+                    TabContent::Connection(attempt) => self.connection_view(id, attempt, cx),
+                };
                 pane.child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .min_w_0()
                         .size_full()
-                        .child(tab.pane.clone()),
+                        .child(content),
                 )
                 .into_any_element()
             }
@@ -2882,38 +2819,32 @@ impl Render for SyncSSH {
                         this.focus_terminal(w, cx);
                         cx.notify();
                     }))
-                    .child(palette.text(
-                        format!(
-                            "{}  {}{}",
-                            if tab.reconnecting {
-                                "↻"
-                            } else if tab.remote
-                                && !matches!(tab.session_state, Some(SessionStatus::Connected))
+                    .child(
+                        palette.text(
+                            format!(
+                                "{}  {}{}",
+                                tab.icon(),
+                                tab.title,
+                                if count > 1 {
+                                    format!(" · {count} 窗格")
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            if tab
+                                .session_state
+                                .as_ref()
+                                .is_some_and(|state| *state != SessionStatus::Connected)
                             {
-                                "○"
-                            } else if tab.remote {
-                                "↗"
+                                0xf1bd72
+                            } else if selected {
+                                0xecf4ff
                             } else {
-                                "⌘"
+                                MUTED
                             },
-                            tab.title,
-                            if count > 1 {
-                                format!(" · {count} 窗格")
-                            } else {
-                                String::new()
-                            }
+                            12.,
                         ),
-                        if tab.remote
-                            && !matches!(tab.session_state, Some(SessionStatus::Connected))
-                        {
-                            0xf1bd72
-                        } else if selected {
-                            0xecf4ff
-                        } else {
-                            MUTED
-                        },
-                        12.,
-                    ))
+                    )
                     .child(
                         Button::new(("close-tab", workspace_id))
                             .ghost()
@@ -2946,7 +2877,9 @@ impl Render for SyncSSH {
             .map(|node| self.render_layout(node, node.panes().len() > 1, cx));
         let terminal = if let Some(tab) = self.tabs.get(self.active) {
             let mut area = column().size_full().min_h_0();
-            if tab.remote
+            let pane = tab.terminal();
+            if pane.is_some()
+                && tab.remote
                 && (!matches!(tab.session_state, Some(SessionStatus::Connected))
                     || tab.reconnect_notice.is_some())
             {
@@ -3025,7 +2958,7 @@ impl Render for SyncSSH {
                     }
                 }
                 area = area.child(bar);
-            } else if tab.pane.read(cx).is_exited() {
+            } else if !tab.remote && pane.is_some_and(|pane| pane.read(cx).is_exited()) {
                 area = area.child(
                     row()
                         .px_3()
@@ -3054,7 +2987,7 @@ impl Render for SyncSSH {
                         .overflow_hidden()
                         .children(workspace),
                 )
-                .when(tab.files_visible, |r| {
+                .when(pane.is_some() && tab.files_visible, |r| {
                     if let Some(files) = &tab.files {
                         r.child(
                             div()
@@ -3070,7 +3003,7 @@ impl Render for SyncSSH {
                         r
                     }
                 })
-                .when(tab.tunnels_visible, |r| {
+                .when(pane.is_some() && tab.tunnels_visible, |r| {
                     if let Some(tunnels) = &tab.tunnel_pane {
                         r.child(
                             div()
@@ -3095,7 +3028,11 @@ impl Render for SyncSSH {
                 .gap_4()
                 .child(palette.text("◈", MINT, 48.))
                 .child(palette.text("SyncSSH", 0xe1edfe, 23.))
-                .child(palette.text("开启本地 Shell，或从左侧选择你的服务器。", MUTED, 14.))
+                .child(palette.text(
+                    "开启本地 Shell，或双击左侧服务器建立 SSH 连接。",
+                    MUTED,
+                    14.,
+                ))
                 .child(
                     Button::new("empty-new")
                         .primary()

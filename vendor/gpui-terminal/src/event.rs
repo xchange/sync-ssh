@@ -17,6 +17,8 @@
 //! | Alacritty Event | TerminalEvent | Description |
 //! |-----------------|---------------|-------------|
 //! | `Event::Wakeup` | `Wakeup` | Terminal has new content |
+//! | `Event::PtyWrite(_)` | `PtyWrite(String)` | Device response |
+//! | `Event::ColorRequest(_, _)` | `ColorRequest` | Query the active terminal palette |
 //! | `Event::Bell` | `Bell` | BEL character received |
 //! | `Event::Title(_)` | `Title(String)` | Title escape sequence (OSC 0/2) |
 //! | `Event::ClipboardStore(_, _)` | `ClipboardStore(String)` | Copy request (OSC 52) |
@@ -25,7 +27,7 @@
 //! | `Event::ChildExit(_)` | `Exit` | Child process exited |
 //! | `Event::ResetTitle` | `Title("")` | Reset to empty title |
 //!
-//! Events like `MouseCursorDirty`, `PtyWrite`, and `CursorBlinkingChange` are
+//! Events like `MouseCursorDirty` and `CursorBlinkingChange` are
 //! ignored as they're handled internally or not needed for GPUI integration.
 //!
 //! # Example
@@ -43,8 +45,43 @@
 //!
 //! [`EventListener`]: alacritty_terminal::event::EventListener
 
+use crate::colors::ColorPalette;
 use alacritty_terminal::event::{Event, EventListener};
-use std::sync::mpsc::Sender;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use std::{fmt, sync::Arc, sync::mpsc::Sender};
+
+/// An OSC color query with the response format selected by the terminal parser.
+#[derive(Clone)]
+pub struct ColorRequest {
+    index: usize,
+    format: Arc<dyn Fn(Rgb) -> String + Send + Sync>,
+}
+
+impl fmt::Debug for ColorRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ColorRequest").field(&self.index).finish()
+    }
+}
+
+impl ColorRequest {
+    /// Format the same effective color the renderer uses for this palette entry.
+    pub fn reply(&self, palette: &ColorPalette, colors: &Colors) -> Option<String> {
+        let color = match self.index {
+            0..=255 => Color::Indexed(self.index as u8),
+            i if i == NamedColor::Foreground as usize => Color::Named(NamedColor::Foreground),
+            i if i == NamedColor::Background as usize => Color::Named(NamedColor::Background),
+            i if i == NamedColor::Cursor as usize => Color::Named(NamedColor::Cursor),
+            _ => return None,
+        };
+        let rgb = palette.resolve(color, colors).to_rgb();
+        Some((self.format)(Rgb {
+            r: (rgb.r * 255.0).round() as u8,
+            g: (rgb.g * 255.0).round() as u8,
+            b: (rgb.b * 255.0).round() as u8,
+        }))
+    }
+}
 
 /// Events emitted by the terminal that the GPUI application cares about.
 ///
@@ -57,6 +94,9 @@ pub enum TerminalEvent {
 
     /// Device status and cursor-position responses sent back to the PTY.
     PtyWrite(String),
+
+    /// The terminal process requested a palette entry or a default color.
+    ColorRequest(ColorRequest),
 
     /// The terminal bell was triggered (visual or audible alert).
     Bell,
@@ -148,8 +188,8 @@ impl EventListener for GpuiEventProxy {
             // Ignore events we don't care about
             Event::MouseCursorDirty => {}
             Event::PtyWrite(data) => self.send(TerminalEvent::PtyWrite(data)),
-            Event::ColorRequest(ref _index, ref _format) => {
-                // Color requests are not commonly used
+            Event::ColorRequest(index, format) => {
+                self.send(TerminalEvent::ColorRequest(ColorRequest { index, format }));
             }
             Event::TextAreaSizeRequest(ref _format) => {
                 // Text area size requests are handled internally

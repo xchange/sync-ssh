@@ -8,12 +8,50 @@ use russh::keys::{decode_secret_key, Certificate, PrivateKeyWithHashAlg, PublicK
 use russh::{Channel, ChannelMsg, Disconnect};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CHUNK_SIZE: usize = 16 * 1024;
 const QUEUE_LENGTH: usize = 128;
+
+/// The operation currently being performed during an interactive SSH connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshConnectStage {
+    Preparing,
+    Connecting,
+    Handshaking,
+    VerifyingHostKey,
+    Authenticating,
+    OpeningTerminal,
+    StartingShell,
+}
+
+impl SshConnectStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "准备连接",
+            Self::Connecting => "连接服务器",
+            Self::Handshaking => "协商 SSH 协议",
+            Self::VerifyingHostKey => "验证服务器主机密钥",
+            Self::Authenticating => "验证登录凭据",
+            Self::OpeningTerminal => "申请远程终端",
+            Self::StartingShell => "启动远程 Shell",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}失败：{source}", .stage.label())]
+pub struct SshConnectError {
+    pub stage: SshConnectStage,
+    pub source: SessionError,
+}
+
+enum ConnectEvent {
+    Stage(SshConnectStage),
+    Ready(Result<(), SessionError>),
+}
 
 /// Authentication material is erased when the configuration is dropped.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -99,14 +137,33 @@ pub fn connect_ssh(
     cols: u16,
     rows: u16,
 ) -> Result<TerminalIo, SessionError> {
-    config.validate()?;
+    let (_keep_alive, cancel) = flume::bounded(1);
+    connect_ssh_with_progress(config, known_hosts, cols, rows, cancel, |_| {})
+        .map_err(|error| error.source)
+}
+
+/// Establishes SSH and reports each setup stage on the calling worker thread.
+/// Send to `cancel` or drop its last sender to stop a pending connection.
+pub fn connect_ssh_with_progress(
+    config: SshConfig,
+    known_hosts: KnownHosts,
+    cols: u16,
+    rows: u16,
+    cancel: Receiver<()>,
+    mut on_stage: impl FnMut(SshConnectStage),
+) -> Result<TerminalIo, SshConnectError> {
+    let mut stage = SshConnectStage::Preparing;
+    on_stage(stage);
+    config
+        .validate()
+        .map_err(|source| SshConnectError { stage, source })?;
     let connection_timeout = CONNECT_TIMEOUT;
     let (cols, rows) = dimensions(cols, rows);
     let (input_tx, input_rx) = flume::bounded(QUEUE_LENGTH);
     let (output_tx, output_rx) = flume::bounded(QUEUE_LENGTH);
     let (stop_tx, stop_rx) = flume::bounded(1);
     let (resize_tx, resize_rx) = tokio::sync::watch::channel((cols, rows));
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (ready_tx, ready_rx) = flume::unbounded();
     let (sftp, sftp_requests, sftp_closed) = crate::sftp::channel();
     let worker_closed = sftp_closed.clone();
     let (tunnels, forwarded, tunnel_service) = crate::tunnel::channel();
@@ -123,35 +180,33 @@ pub fn connect_ssh(
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    let _ = ready_tx.send(Err(SessionError::Io(error)));
+                    let _ = ready_tx.send(ConnectEvent::Ready(Err(SessionError::Io(error))));
                     return;
                 }
             };
             runtime.block_on(async move {
-                let connected = tokio::time::timeout(
-                    connection_timeout,
-                    establish(
+                let connected = tokio::select! {
+                    biased;
+                    _ = cancel.recv_async() => Err(SessionError::Cancelled),
+                    _ = tokio::time::sleep(connection_timeout) => Err(SessionError::Timeout),
+                    result = establish(
                         config,
                         known_hosts,
                         cols,
                         rows,
                         forwarded,
                         disconnect_reason.clone(),
-                    ),
-                )
-                .await;
+                        &ready_tx,
+                    ) => result,
+                };
                 let (session, channel) = match connected {
-                    Ok(Ok(value)) => value,
-                    Ok(Err(error)) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                    Err(_) => {
-                        let _ = ready_tx.send(Err(SessionError::Timeout));
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = ready_tx.send(ConnectEvent::Ready(Err(error)));
                         return;
                     }
                 };
-                if ready_tx.send(Ok(())).is_err() {
+                if ready_tx.send(ConnectEvent::Ready(Ok(()))).is_err() {
                     return;
                 }
                 let session = Arc::new(session);
@@ -207,15 +262,37 @@ pub fn connect_ssh(
                 )
                 .await;
             });
+        })
+        .map_err(|error| SshConnectError {
+            stage,
+            source: error.into(),
         })?;
     // Bound the caller too: a malfunctioning runtime must not stall the app.
-    match ready_rx.recv_timeout(connection_timeout + Duration::from_secs(1)) {
-        Ok(result) => result?,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = stop_tx.try_send(());
-            return Err(SessionError::Timeout);
+    let deadline = Instant::now() + connection_timeout + Duration::from_secs(1);
+    loop {
+        match ready_rx.recv_deadline(deadline) {
+            Ok(ConnectEvent::Stage(next)) => {
+                stage = next;
+                on_stage(stage);
+            }
+            Ok(ConnectEvent::Ready(result)) => {
+                result.map_err(|source| SshConnectError { stage, source })?;
+                break;
+            }
+            Err(flume::RecvTimeoutError::Timeout) => {
+                let _ = stop_tx.try_send(());
+                return Err(SshConnectError {
+                    stage,
+                    source: SessionError::Timeout,
+                });
+            }
+            Err(flume::RecvTimeoutError::Disconnected) => {
+                return Err(SshConnectError {
+                    stage,
+                    source: SessionError::Transport("connection worker stopped".into()),
+                });
+            }
         }
-        Err(_) => return Err(SessionError::Transport("connection worker stopped".into())),
     }
     Ok(TerminalIo {
         sftp: Some(sftp),
@@ -244,6 +321,7 @@ struct VerifiedClient {
     port: u16,
     known_hosts: KnownHosts,
     verification_error: Arc<Mutex<Option<SessionError>>>,
+    initial_progress: Option<Sender<ConnectEvent>>,
     forwarded: Option<Sender<crate::tunnel::Forwarded>>,
     disconnect_reason: Arc<Mutex<Option<String>>>,
 }
@@ -255,6 +333,9 @@ impl client::Handler for VerifiedClient {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        if let Some(progress) = self.initial_progress.take() {
+            let _ = progress.send(ConnectEvent::Stage(SshConnectStage::VerifyingHostKey));
+        }
         // We pin the actual host public key, including when a server presents a
         // certificate. We do not silently treat any CA as trusted.
         let result = HostKey::from_public_key(&self.host, self.port, &key.public_key())
@@ -326,15 +407,24 @@ async fn establish(
     rows: u16,
     forwarded: Sender<crate::tunnel::Forwarded>,
     disconnect_reason: Arc<Mutex<Option<String>>>,
+    progress: &Sender<ConnectEvent>,
 ) -> Result<Established, SessionError> {
-    let session =
-        connect_verified(&config, known_hosts, Some(forwarded), disconnect_reason).await?;
+    let session = connect_verified(
+        &config,
+        known_hosts,
+        Some(forwarded),
+        disconnect_reason,
+        progress,
+    )
+    .await?;
+    let _ = progress.send(ConnectEvent::Stage(SshConnectStage::OpeningTerminal));
     let mut channel = session.channel_open_session().await.map_err(transport)?;
     channel
         .request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[])
         .await
         .map_err(transport)?;
     expect_success(&mut channel, "server denied PTY allocation").await?;
+    let _ = progress.send(ConnectEvent::Stage(SshConnectStage::StartingShell));
     channel.request_shell(true).await.map_err(transport)?;
     expect_success(&mut channel, "server denied interactive shell").await?;
     Ok((session, channel))
@@ -345,6 +435,7 @@ async fn connect_verified(
     known_hosts: KnownHosts,
     forwarded: Option<Sender<crate::tunnel::Forwarded>>,
     disconnect_reason: Arc<Mutex<Option<String>>>,
+    progress: &Sender<ConnectEvent>,
 ) -> Result<client::Handle<VerifiedClient>, SessionError> {
     let verification_error = Arc::new(Mutex::new(None));
     let handler = VerifiedClient {
@@ -352,6 +443,7 @@ async fn connect_verified(
         port: endpoint.port,
         known_hosts,
         verification_error: verification_error.clone(),
+        initial_progress: Some(progress.clone()),
         forwarded,
         disconnect_reason,
     };
@@ -364,12 +456,13 @@ async fn connect_verified(
         nodelay: true,
         ..Default::default()
     });
-    let connection = client::connect(
-        client_config,
-        (endpoint.host.as_str(), endpoint.port),
-        handler,
-    )
-    .await;
+    let _ = progress.send(ConnectEvent::Stage(SshConnectStage::Connecting));
+    let socket = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(transport)?;
+    let _ = socket.set_nodelay(true);
+    let _ = progress.send(ConnectEvent::Stage(SshConnectStage::Handshaking));
+    let connection = client::connect_stream(client_config, socket, handler).await;
     let mut session = match connection {
         Ok(session) => session,
         Err(error) => {
@@ -381,6 +474,7 @@ async fn connect_verified(
             return Err(transport(error));
         }
     };
+    let _ = progress.send(ConnectEvent::Stage(SshConnectStage::Authenticating));
     let authenticated = match &endpoint.auth {
         SshAuth::Password(password) => session
             .authenticate_password(&endpoint.username, password.as_str())

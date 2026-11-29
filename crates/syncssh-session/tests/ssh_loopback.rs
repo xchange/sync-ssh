@@ -9,7 +9,10 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use syncssh_session::{connect_ssh, HostKey, KnownHosts, SessionError, SshAuth, SshConfig};
+use syncssh_session::{
+    connect_ssh, connect_ssh_with_progress, HostKey, KnownHosts, SessionError, SshAuth, SshConfig,
+    SshConnectStage,
+};
 
 #[derive(Clone)]
 struct EchoServer {
@@ -180,12 +183,39 @@ fn real_ssh_verifies_key_before_auth_then_supports_password_key_and_resize() {
     trusted.trust(key).unwrap();
     let mut bad_password = config.clone();
     bad_password.auth = SshAuth::Password("incorrect".into());
-    assert!(matches!(
-        connect_ssh(bad_password, trusted.clone(), 80, 24),
-        Err(SessionError::Authentication)
-    ));
+    let (_keep_alive, cancel) = flume::bounded(1);
+    let error = connect_ssh_with_progress(
+        bad_password,
+        trusted.clone(),
+        80,
+        24,
+        cancel.clone(),
+        |_| {},
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.stage, SshConnectStage::Authenticating);
+    assert!(matches!(error.source, SessionError::Authentication));
+    assert!(!error.to_string().contains("incorrect"));
 
-    let mut terminal = connect_ssh(config.clone(), trusted.clone(), 80, 24).unwrap();
+    let mut stages = Vec::new();
+    let mut terminal =
+        connect_ssh_with_progress(config.clone(), trusted.clone(), 80, 24, cancel, |stage| {
+            stages.push(stage);
+        })
+        .unwrap();
+    assert_eq!(
+        stages,
+        [
+            SshConnectStage::Preparing,
+            SshConnectStage::Connecting,
+            SshConnectStage::Handshaking,
+            SshConnectStage::VerifyingHostKey,
+            SshConnectStage::Authenticating,
+            SshConnectStage::OpeningTerminal,
+            SshConnectStage::StartingShell,
+        ]
+    );
     let data = b"\x1b[A UTF-8 \xe4\xb8\xad\xe6\x96\x87\r\n";
     terminal.writer.write_all(data).unwrap();
     (terminal.resize)(111, 37);
@@ -217,4 +247,27 @@ fn real_ssh_verifies_key_before_auth_then_supports_password_key_and_resize() {
     let terminal = connect_ssh(key_config, trusted, 80, 24).unwrap();
     drop(terminal);
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn closing_a_pending_connection_cancels_a_stalled_handshake() {
+    // Accept TCP at the kernel level but never send an SSH banner.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = SshConfig {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        username: "test".into(),
+        auth: SshAuth::Password("unused".into()),
+    };
+    let (cancel_tx, cancel_rx) = flume::bounded(1);
+    let error =
+        connect_ssh_with_progress(config, KnownHosts::memory(), 80, 24, cancel_rx, |stage| {
+            if stage == SshConnectStage::Handshaking {
+                cancel_tx.send(()).unwrap();
+            }
+        })
+        .err()
+        .unwrap();
+    assert_eq!(error.stage, SshConnectStage::Handshaking);
+    assert!(matches!(error.source, SessionError::Cancelled));
 }

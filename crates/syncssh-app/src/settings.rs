@@ -229,6 +229,7 @@ pub struct Preferences {
     pub cursor: CursorChoice,
     pub cursor_blink: bool,
     pub scrollback: usize,
+    pub copy_on_select: bool,
     #[serde(flatten)]
     pub effects: Effects,
     pub sidebar_collapsed: bool,
@@ -245,6 +246,7 @@ impl Default for Preferences {
             cursor: CursorChoice::Underline,
             cursor_blink: true,
             scrollback: 10_000,
+            copy_on_select: true,
             effects: Effects::default(),
             sidebar_collapsed: false,
         }
@@ -379,7 +381,7 @@ impl SettingsSection {
     fn description(self) -> &'static str {
         match self {
             Self::Appearance => "选择工作区和终端的配色。",
-            Self::Terminal => "调整字体、显示密度和滚动历史。",
+            Self::Terminal => "调整字体、显示密度、滚动历史和选中复制。",
             Self::CursorEffects => "设置光标样式，分别控制输入与鼠标的视觉效果。",
             Self::Security => "管理本机加密凭据库。",
             Self::CloudBackup => "选择本地凭据库文件，或配置云服务进行加密备份与恢复。",
@@ -698,8 +700,16 @@ impl SettingsPane {
             .into_any_element()
     }
 
-    fn terminal_view(&self, cx: &App) -> AnyElement {
+    fn terminal_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::appearance::palette(cx);
+        let copy_on_select = Checkbox::new("pref-copy-on-select")
+            .label("自动复制 SSH 窗格中鼠标选中的文本")
+            .checked(self.draft.copy_on_select)
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, checked, _, cx| {
+                this.draft.copy_on_select = *checked;
+                cx.notify();
+            }));
         div().flex().flex_col().gap_5()
             .child(div().flex().flex_col().gap_2()
                 .child("终端字体（推荐等宽字体）")
@@ -713,6 +723,7 @@ impl SettingsPane {
             .child(self.field("history"))
             .child(div().text_xs().text_color(rgb(palette.muted)).child("下拉列表支持搜索系统已安装字体及应用内置字体。缺少字符时依次使用备份字体及系统字体；Windows / macOS 自动补充中日韩字符与图标，Linux 由系统字体配置决定。"))
             .child(div().text_xs().text_color(rgb(palette.muted)).child("减少滚动历史会丢弃超出部分；字号和行高变化会同步调整终端尺寸。"))
+            .child(copy_on_select)
             .into_any_element()
     }
 
@@ -1224,6 +1235,7 @@ mod tests {
     #[test]
     fn preferences_roundtrip_defaults_and_validation() {
         let directory = tempfile::tempdir().unwrap();
+        assert!(Preferences::default().copy_on_select);
         assert_eq!(
             Preferences::load(directory.path()).unwrap(),
             Preferences::default()
@@ -1237,6 +1249,7 @@ mod tests {
             cursor: CursorChoice::Beam,
             cursor_blink: true,
             scrollback: 20_000,
+            copy_on_select: false,
             effects: Effects {
                 input: false,
                 mouse: true,
@@ -1257,7 +1270,9 @@ mod tests {
             r#"{"theme":"midnight"}"#,
         )
         .unwrap();
-        assert_eq!(Preferences::load(directory.path()).unwrap().font_size, 14.);
+        let legacy = Preferences::load(directory.path()).unwrap();
+        assert_eq!(legacy.font_size, 14.);
+        assert!(legacy.copy_on_select);
         std::fs::write(
             directory.path().join("preferences.json"),
             r#"{"scrollback":999999999}"#,

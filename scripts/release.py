@@ -125,7 +125,11 @@ def write_manifest(version, repo, output):
     (output / "SHA256SUMS.txt").write_text("".join(checksums), encoding="utf-8")
     base = "https://github.com/{}/releases/download/v{}/".format(repo, version)
     labels = ("macOS Apple Silicon (M1 or later)", "macOS Intel", "Windows x64")
-    lines = ["## SyncSSH " + version, "", "| Platform | Download |", "| --- | --- |"]
+    lines = ["## SyncSSH " + version, ""]
+    notes = ROOT / ".github" / "release-notes" / ("v" + version + ".md")
+    if notes.is_file():
+        lines.extend([notes.read_text(encoding="utf-8").strip(), ""])
+    lines.extend(["| Platform | Download |", "| --- | --- |"])
     lines.extend("| {} | [{}]({}{}) |".format(label, name, base, name) for label, name in zip(labels, names))
     lines.extend([
         "", "[SHA256 checksums](" + base + "SHA256SUMS.txt)", "",

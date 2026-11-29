@@ -236,6 +236,15 @@ impl TerminalState {
         self.parser.advance(&mut *term, bytes);
     }
 
+    /// Return the highlighted text when a mouse selection finishes with automatic copy enabled.
+    pub(crate) fn completed_selection_text(&self, copy_on_select: bool) -> Option<String> {
+        if !copy_on_select {
+            return None;
+        }
+        self.with_term(|term| term.selection_to_string())
+            .filter(|text| !text.is_empty())
+    }
+
     /// Resize the terminal to new dimensions.
     ///
     /// This method updates the terminal's internal grid to match the new size.
@@ -501,12 +510,103 @@ mod tests {
 #[cfg(test)]
 mod syncssh_tests {
     use super::*;
+    use crate::ColorPalette;
     use crate::event::TerminalEvent;
     use alacritty_terminal::{
         grid::Scroll,
         index::{Column, Line, Point, Side},
         selection::{Selection, SelectionType},
     };
+
+    fn color_reply(
+        terminal: &TerminalState,
+        rx: &std::sync::mpsc::Receiver<TerminalEvent>,
+        palette: &ColorPalette,
+    ) -> String {
+        rx.try_iter()
+            .find_map(|event| match event {
+                TerminalEvent::ColorRequest(request) => {
+                    terminal.with_term(|term| request.reply(palette, term.colors()))
+                }
+                _ => None,
+            })
+            .expect("terminal should answer the color query")
+    }
+
+    #[test]
+    fn vim_background_query_reports_the_active_theme() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut terminal = TerminalState::new(20, 3, GpuiEventProxy::new(tx));
+        for ((r, g, b), expected) in [
+            ((0x0a, 0x10, 0x1c), "\x1b]11;rgb:0a0a/1010/1c1c\x07"),
+            ((0xf5, 0xf7, 0xfb), "\x1b]11;rgb:f5f5/f7f7/fbfb\x07"),
+        ] {
+            let palette = ColorPalette::builder().background(r, g, b).build();
+            terminal.process_bytes(b"\x1b]11;");
+            terminal.process_bytes(b"?\x07");
+            assert_eq!(color_reply(&terminal, &rx, &palette), expected);
+        }
+    }
+
+    #[test]
+    fn indexed_color_query_follows_osc_override_and_reset() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut terminal = TerminalState::new(20, 3, GpuiEventProxy::new(tx));
+        let palette = ColorPalette::default();
+        terminal.process_bytes(b"\x1b]4;240;#123456\x07\x1b]4;240;?\x1b\\");
+        assert_eq!(
+            color_reply(&terminal, &rx, &palette),
+            "\x1b]4;240;rgb:1212/3434/5656\x1b\\"
+        );
+        terminal.process_bytes(b"\x1b]104;240\x07\x1b]4;240;?\x1b\\");
+        assert_eq!(
+            color_reply(&terminal, &rx, &palette),
+            "\x1b]4;240;rgb:5858/5858/5858\x1b\\"
+        );
+    }
+
+    #[test]
+    fn copy_on_select_uses_the_existing_nonempty_highlight() {
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut terminal = TerminalState::new(20, 3, GpuiEventProxy::new(tx));
+        terminal.process_bytes(b"alpha beta");
+        let point = |col| Point::new(Line(0), Column(col));
+        let begin = |kind, col| {
+            terminal.with_term_mut(|term| {
+                term.selection = Some(Selection::new(kind, point(col), Side::Left))
+            });
+        };
+        let drag = |col| {
+            terminal.with_term_mut(|term| {
+                term.selection
+                    .as_mut()
+                    .unwrap()
+                    .update(point(col), Side::Right)
+            });
+        };
+        begin(SelectionType::Simple, 0);
+        assert_eq!(terminal.completed_selection_text(true), None);
+        drag(4);
+        assert_eq!(terminal.completed_selection_text(false), None);
+        assert_eq!(
+            terminal.completed_selection_text(true).as_deref(),
+            Some("alpha")
+        );
+        begin(SelectionType::Semantic, 7);
+        assert_eq!(
+            terminal.completed_selection_text(true).as_deref(),
+            Some("beta")
+        );
+        begin(SelectionType::Lines, 7);
+        assert_eq!(
+            terminal.completed_selection_text(true).as_deref(),
+            Some("alpha beta\n")
+        );
+        assert!(terminal.with_term(|term| term.selection.is_some()));
+        begin(SelectionType::Simple, 12);
+        drag(16);
+        assert_eq!(terminal.completed_selection_text(true), None);
+    }
 
     #[test]
     fn terminal_protocol_and_selection_survive_scrollback() {

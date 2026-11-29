@@ -137,6 +137,10 @@ impl KnownHosts {
     /// Existing different keys cannot be overwritten through this API.
     pub fn trust(&mut self, key: HostKey) -> Result<(), SessionError> {
         let key = key.checked()?;
+        // Different connection tabs can confirm host keys at the same time. Keep
+        // the reload, conflict check and atomic file replacement in one transaction.
+        static TRUST_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writer = TRUST_WRITE.lock().unwrap_or_else(|err| err.into_inner());
         let mut next = if let Some(path) = &self.path {
             Self::load(path)?
         } else {
@@ -291,6 +295,32 @@ mod tests {
         hosts.trust(other.clone()).unwrap();
         stale.trust(other.clone()).unwrap();
         stale.verify(&other).unwrap();
+    }
+
+    #[test]
+    fn concurrent_confirmations_persist_both_host_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts.json");
+        let keys = [
+            sample("first.example", 22, 1),
+            sample("second.example", 22, 2),
+        ];
+        let start = std::sync::Barrier::new(keys.len());
+        std::thread::scope(|scope| {
+            for key in &keys {
+                let mut hosts = KnownHosts::load(&path).unwrap();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    hosts.trust(key.clone()).unwrap();
+                });
+            }
+        });
+        let saved = KnownHosts::load(path).unwrap();
+        assert_eq!(saved.entries().len(), keys.len());
+        for key in &keys {
+            saved.verify(key).unwrap();
+        }
     }
 
     #[test]
