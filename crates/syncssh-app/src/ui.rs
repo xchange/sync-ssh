@@ -624,7 +624,7 @@ impl SyncSSH {
             cx.notify();
         });
         pane.update(cx, |pane, cx| {
-            pane.apply_preferences(&self.preferences, remote, cx);
+            pane.apply_preferences(&self.preferences, cx);
             pane.set_input_enabled(self.panel.is_none(), cx);
         });
         let mut tunnel_subscription = None;
@@ -1216,7 +1216,7 @@ impl SyncSSH {
                             for tab in &this.tabs {
                                 if let Some(pane) = tab.terminal() {
                                     pane.update(cx, |pane, cx| {
-                                        pane.apply_preferences(preferences, tab.remote, cx)
+                                        pane.apply_preferences(preferences, cx)
                                     });
                                 }
                             }

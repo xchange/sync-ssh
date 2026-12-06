@@ -703,7 +703,7 @@ impl SettingsPane {
     fn terminal_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::appearance::palette(cx);
         let copy_on_select = Checkbox::new("pref-copy-on-select")
-            .label("自动复制 SSH 窗格中鼠标选中的文本")
+            .label("自动复制鼠标选中的文本（本地终端和 SSH）")
             .checked(self.draft.copy_on_select)
             .disabled(self.busy)
             .on_click(cx.listener(|this, checked, _, cx| {

@@ -255,12 +255,7 @@ impl TerminalPane {
         }
     }
 
-    pub fn apply_preferences(
-        &mut self,
-        preferences: &Preferences,
-        remote: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn apply_preferences(&mut self, preferences: &Preferences, cx: &mut Context<Self>) {
         self.palette = preferences.theme.palette();
         self.set_effects(preferences.effects, cx);
         let font_fallbacks = crate::fonts::fallback_families(
@@ -269,7 +264,7 @@ impl TerminalPane {
             cx.text_system(),
         );
         self.terminal.update(cx, |terminal, cx| {
-            terminal.set_copy_on_select(remote && preferences.copy_on_select);
+            terminal.set_copy_on_select(preferences.copy_on_select);
             let mut config = terminal.config().clone();
             config.font_family = preferences.font_family.clone();
             config.font_fallbacks = font_fallbacks;

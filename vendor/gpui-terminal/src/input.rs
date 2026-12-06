@@ -17,9 +17,9 @@
 //! | Space | ` ` (0x20) | Space |
 //! | Ctrl+Space | `\x00` | NUL |
 //!
-//! ## Arrow Keys
+//! ## Cursor Keys
 //!
-//! Arrow key sequences depend on application cursor mode:
+//! Cursor key sequences depend on application cursor mode:
 //!
 //! | Key | Normal Mode | App Cursor Mode |
 //! |-----|-------------|-----------------|
@@ -27,13 +27,13 @@
 //! | Down | `\x1b[B` | `\x1bOB` |
 //! | Right | `\x1b[C` | `\x1bOC` |
 //! | Left | `\x1b[D` | `\x1bOD` |
+//! | Home | `\x1b[H` | `\x1bOH` |
+//! | End | `\x1b[F` | `\x1bOF` |
 //!
 //! ## Navigation Keys
 //!
 //! | Key | Sequence |
 //! |-----|----------|
-//! | Home | `\x1b[H` |
-//! | End | `\x1b[F` |
 //! | PageUp | `\x1b[5~` |
 //! | PageDown | `\x1b[6~` |
 //! | Insert | `\x1b[2~` |
@@ -65,7 +65,7 @@
 //!
 //! The [`TermMode`] flags affect key sequences:
 //!
-//! - **APP_CURSOR**: Changes arrow key sequences from CSI to SS3 format
+//! - **APP_CURSOR**: Changes cursor key sequences from CSI to SS3 format
 //!
 //! # Example
 //!
@@ -95,7 +95,7 @@ use gpui::Keystroke;
 /// # Arguments
 ///
 /// * `keystroke` - The GPUI keystroke to convert
-/// * `mode` - The current terminal mode (affects arrow key sequences)
+/// * `mode` - The current terminal mode (affects cursor key sequences)
 ///
 /// # Returns
 ///
@@ -114,6 +114,15 @@ use gpui::Keystroke;
 /// assert_eq!(bytes, Some(b"\r".to_vec()));
 /// ```
 pub fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+    let cursor_key = |suffix| {
+        let prefix = if mode.contains(TermMode::APP_CURSOR) {
+            b'O'
+        } else {
+            b'['
+        };
+        vec![0x1b, prefix, suffix]
+    };
+
     // Handle special keys first
     match keystroke.key.as_str() {
         // Basic control characters
@@ -134,35 +143,15 @@ pub fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u
             return Some(b"\t".to_vec());
         }
 
-        // Arrow keys - check APP_CURSOR mode
-        "up" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOA".to_vec());
-            }
-            return Some(b"\x1b[A".to_vec());
-        }
-        "down" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOB".to_vec());
-            }
-            return Some(b"\x1b[B".to_vec());
-        }
-        "right" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOC".to_vec());
-            }
-            return Some(b"\x1b[C".to_vec());
-        }
-        "left" => {
-            if mode.contains(TermMode::APP_CURSOR) {
-                return Some(b"\x1bOD".to_vec());
-            }
-            return Some(b"\x1b[D".to_vec());
-        }
+        // xterm cursor keys follow DECCKM (application cursor mode).
+        "up" => return Some(cursor_key(b'A')),
+        "down" => return Some(cursor_key(b'B')),
+        "right" => return Some(cursor_key(b'C')),
+        "left" => return Some(cursor_key(b'D')),
+        "home" => return Some(cursor_key(b'H')),
+        "end" => return Some(cursor_key(b'F')),
 
         // Navigation keys
-        "home" => return Some(b"\x1b[H".to_vec()),
-        "end" => return Some(b"\x1b[F".to_vec()),
         "pageup" => return Some(b"\x1b[5~".to_vec()),
         "pagedown" => return Some(b"\x1b[6~".to_vec()),
         "insert" => return Some(b"\x1b[2~".to_vec()),
@@ -355,6 +344,29 @@ mod tests {
 
         let delete = Keystroke::parse("delete").unwrap();
         assert_eq!(keystroke_to_bytes(&delete, mode), Some(b"\x1b[3~".to_vec()));
+    }
+
+    #[test]
+    fn home_and_end_follow_cursor_mode_changes() {
+        use crate::{event::GpuiEventProxy, terminal::TerminalState};
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut terminal = TerminalState::new(80, 24, GpuiEventProxy::new(tx));
+        let home = Keystroke::parse("home").unwrap();
+        let end = Keystroke::parse("end").unwrap();
+
+        for (output, expected_home, expected_end) in [
+            (b"\x1b[?1h", b"\x1bOH", b"\x1bOF"),
+            (b"\x1b[?1l", b"\x1b[H", b"\x1b[F"),
+        ] {
+            terminal.process_bytes(output);
+            let mode = terminal.mode();
+            assert_eq!(
+                keystroke_to_bytes(&home, mode),
+                Some(expected_home.to_vec())
+            );
+            assert_eq!(keystroke_to_bytes(&end, mode), Some(expected_end.to_vec()));
+        }
     }
 
     #[test]
