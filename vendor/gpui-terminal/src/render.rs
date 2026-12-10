@@ -63,11 +63,11 @@ use crate::colors::ColorPalette;
 use crate::event::GpuiEventProxy;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
-use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::Match;
-use alacritty_terminal::vte::ansi::Color;
+use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle};
 use gpui::{
     App, Bounds, Edges, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Pixels,
     Point, SharedString, Size, TextRun, TextSystem, UnderlineStyle, Window, px, quad,
@@ -253,6 +253,8 @@ pub struct TerminalRenderer {
     pub palette: ColorPalette,
 
     pub(crate) cursor_visible: bool,
+    cursor_shape_override: Option<CursorShape>,
+    cursor_blink_override: Option<bool>,
 
     pub(crate) search_matches: Arc<Vec<Match>>,
     pub(crate) search_current: Option<usize>,
@@ -302,6 +304,8 @@ impl TerminalRenderer {
             line_height_multiplier,
             palette,
             cursor_visible: true,
+            cursor_shape_override: None,
+            cursor_blink_override: None,
             search_matches: Arc::default(),
             search_current: None,
         }
@@ -795,14 +799,12 @@ impl TerminalRenderer {
             }
         }
 
-        if !self.cursor_visible
-            || !term
-                .mode()
-                .contains(alacritty_terminal::term::TermMode::SHOW_CURSOR)
-            || grid.display_offset() != 0
-        {
+        if !self.cursor_visible {
             return;
         }
+        let Some(style) = self.cursor_style(term) else {
+            return;
+        };
         // Paint cursor
         let cursor_point = grid.cursor.point;
         let cursor_x = origin.x + self.cell_width * (cursor_point.column.0 as f32);
@@ -813,8 +815,7 @@ impl TerminalRenderer {
             colors,
         );
 
-        use alacritty_terminal::vte::ansi::CursorShape;
-        let cursor_bounds = match term.cursor_style().shape {
+        let cursor_bounds = match style.shape {
             CursorShape::Hidden => return,
             CursorShape::Beam => Bounds::new(
                 Point {
@@ -847,9 +848,9 @@ impl TerminalRenderer {
                 },
             ),
         };
-        let hollow = matches!(term.cursor_style().shape, CursorShape::HollowBlock);
+        let hollow = style.shape == CursorShape::HollowBlock;
         let mut fill = cursor_color;
-        if matches!(term.cursor_style().shape, CursorShape::Block) {
+        if style.shape == CursorShape::Block {
             fill.a *= 0.45;
         }
 
@@ -866,11 +867,110 @@ impl TerminalRenderer {
             Default::default(),
         ));
     }
+
+    pub(crate) fn set_cursor_preferences(&mut self, shape: Option<CursorShape>, blinking: bool) {
+        self.cursor_shape_override = shape;
+        self.cursor_blink_override = Some(blinking);
+    }
+
+    /// The blink timer and painter must agree on the style of the live cursor.
+    pub(crate) fn cursor_style(&self, term: &Term<GpuiEventProxy>) -> Option<CursorStyle> {
+        let requested = term.cursor_style();
+        if !term.mode().contains(TermMode::SHOW_CURSOR)
+            || term.grid().display_offset() != 0
+            || requested.shape == CursorShape::Hidden
+        {
+            return None;
+        }
+        let shape = self.cursor_shape_override.unwrap_or(requested.shape);
+        (shape != CursorShape::Hidden).then_some(CursorStyle {
+            shape,
+            blinking: self.cursor_blink_override.unwrap_or(requested.blinking),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::TerminalState;
+
+    #[test]
+    fn live_cursor_preferences_take_precedence_over_terminal_sequences() {
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut state = TerminalState::new(20, 3, GpuiEventProxy::new(tx));
+        let mut renderer =
+            TerminalRenderer::new("monospace".into(), px(14.), 1.2, ColorPalette::default());
+        state.process_bytes(b"\x1b[2 q");
+
+        for shape in [
+            CursorShape::Beam,
+            CursorShape::Block,
+            CursorShape::Underline,
+        ] {
+            for blinking in [false, true] {
+                renderer.set_cursor_preferences(Some(shape), blinking);
+                for output in [
+                    b"".as_slice(),
+                    b"\x1b[5 q\x1b[?12h",
+                    b"\x1b[2 q\x1b[?12l",
+                    b"\x1b[0 q",
+                ] {
+                    state.process_bytes(output);
+                    assert_eq!(
+                        state.with_term(|term| renderer.cursor_style(term)),
+                        Some(CursorStyle { shape, blinking }),
+                    );
+                }
+            }
+        }
+
+        // A program can still switch shapes when the user selects that mode.
+        renderer.set_cursor_preferences(None, true);
+        state.process_bytes(b"\x1b[?1049h\x1b[6 q");
+        assert_eq!(
+            state.with_term(|term| renderer.cursor_style(term)),
+            Some(CursorStyle {
+                shape: CursorShape::Beam,
+                blinking: true
+            }),
+        );
+        renderer.set_cursor_preferences(None, false);
+        state.process_bytes(b"\x1b[3 q\x1b[?12h");
+        assert_eq!(
+            state.with_term(|term| renderer.cursor_style(term)),
+            Some(CursorStyle {
+                shape: CursorShape::Underline,
+                blinking: false
+            }),
+        );
+    }
+
+    #[test]
+    fn cursor_preferences_respect_hidden_cursor_and_scrollback() {
+        use alacritty_terminal::grid::Scroll;
+
+        let (tx, _) = std::sync::mpsc::channel();
+        let mut state = TerminalState::new(20, 2, GpuiEventProxy::new(tx));
+        let mut renderer =
+            TerminalRenderer::new("monospace".into(), px(14.), 1.2, ColorPalette::default());
+        renderer.set_cursor_preferences(Some(CursorShape::Beam), true);
+        state.process_bytes(b"one\r\ntwo\r\nthree\x1b[?25l");
+        state.with_term(|term| assert!(renderer.cursor_style(term).is_none()));
+        state.process_bytes(b"\x1b[?25h");
+        state.with_term_mut(|term| {
+            term.scroll_display(Scroll::Top);
+            assert!(renderer.cursor_style(term).is_none());
+            term.scroll_display(Scroll::Bottom);
+            assert_eq!(
+                renderer.cursor_style(term),
+                Some(CursorStyle {
+                    shape: CursorShape::Beam,
+                    blinking: true
+                }),
+            );
+        });
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -275,11 +275,12 @@ impl TerminalPane {
             terminal.update_config(config, cx);
             use gpui_terminal::view::CursorShape;
             let shape = match preferences.cursor {
-                CursorChoice::Block => CursorShape::Block,
-                CursorChoice::Underline => CursorShape::Underline,
-                CursorChoice::Beam => CursorShape::Beam,
+                CursorChoice::Block => Some(CursorShape::Block),
+                CursorChoice::Underline => Some(CursorShape::Underline),
+                CursorChoice::Beam => Some(CursorShape::Beam),
+                CursorChoice::Application => None,
             };
-            terminal.set_cursor_style(shape, preferences.cursor_blink, cx);
+            terminal.set_cursor_preferences(shape, preferences.cursor_blink, cx);
         });
         cx.notify();
     }

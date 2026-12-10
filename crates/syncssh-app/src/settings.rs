@@ -180,6 +180,7 @@ pub enum CursorChoice {
     #[default]
     Underline,
     Beam,
+    Application,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -734,6 +735,7 @@ impl SettingsPane {
             (CursorChoice::Block, "方块"),
             (CursorChoice::Underline, "下划线"),
             (CursorChoice::Beam, "竖线"),
+            (CursorChoice::Application, "跟随程序"),
         ]
         .into_iter()
         .enumerate()
@@ -764,7 +766,7 @@ impl SettingsPane {
                         div()
                             .text_xs()
                             .text_color(rgb(palette.muted))
-                            .child("终端程序可以临时覆盖光标样式。"),
+                            .child("选择“跟随程序”可让 Vim 等程序切换光标形状。"),
                     ),
             )
             .child(

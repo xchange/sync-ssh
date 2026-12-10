@@ -15,7 +15,7 @@ Changes inherited from Aurora Terminal (maintained by SyncSSH):
 - Content-free input event and cursor geometry for optional decorative effects.
 - Background literal/regex search over grid snapshots, including scrollback and soft wraps, with explicit case matching, bounded result counts, independent highlights and navigation.
 - Immediate terminal-exit events for hidden tabs; terminal input remains disabled after the output stream ends.
-- Live appearance updates retain the terminal session: font metrics trigger resize, history limits resize existing scrollback, and application cursor-shape escapes override the configured default. Cursor blinking uses a bounded timer only while the focused terminal is rendered.
+- Live appearance updates retain the terminal session. Font metrics trigger resize and history limits resize existing scrollback. SyncSSH supports fixed cursor shapes and a choice to follow program-selected shapes. The blink preference applies to both, with one timer for the focused, visible cursor in the active window.
 - Ordered per-character font fallback for terminal output, bold/italic styles and IME composition. Native font cascades are supplemented by cached glyph-coverage checks so custom and embedded fallback fonts also work on GPUI backends without full cascade support; cell dimensions remain based on the primary font.
 - SyncSSH does not register OSC52 clipboard callbacks, so remote output cannot read or overwrite the clipboard.
 

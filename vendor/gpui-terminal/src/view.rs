@@ -58,6 +58,7 @@ use alacritty_terminal::{
     index::{Column, Line, Point as GridPoint},
     selection::{Selection, SelectionType},
     term::TermMode,
+    vte::ansi::CursorStyle,
 };
 use gpui::{Edges, *};
 use std::cell::Cell;
@@ -70,6 +71,12 @@ use std::thread;
 use std::time::Duration;
 
 pub use alacritty_terminal::vte::ansi::CursorShape;
+
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const DEFAULT_CURSOR_STYLE: CursorStyle = CursorStyle {
+    shape: CursorShape::Underline,
+    blinking: false,
+};
 
 /// An input notification deliberately contains no typed text.
 #[derive(Clone, Copy)]
@@ -431,9 +438,7 @@ pub struct TerminalView {
     content_revision: u64,
     search_generation: u64,
     search_reveal: bool,
-    default_cursor_shape: CursorShape,
-    default_cursor_blink: bool,
-    cursor_visible: bool,
+    default_cursor_style: CursorStyle,
     cursor_blink_task: Option<Task<()>>,
 
     /// The renderer for drawing terminal content
@@ -533,13 +538,7 @@ impl TerminalView {
             config.scrollback,
             event_proxy,
         );
-        state.update_preferences(
-            config.scrollback,
-            alacritty_terminal::vte::ansi::CursorStyle {
-                shape: CursorShape::Underline,
-                blinking: false,
-            },
-        );
+        state.update_preferences(config.scrollback, DEFAULT_CURSOR_STYLE);
 
         // Create renderer with font settings and color palette
         let mut renderer = TerminalRenderer::new(
@@ -593,10 +592,8 @@ impl TerminalView {
                         // Notify view to process the Exit event
                         let _ = this.update(cx, |view, cx: &mut Context<Self>| {
                             view.exited = true;
-                            view.input_enabled = false;
-                            view.marked.clear();
+                            view.set_input_enabled(false, cx);
                             cx.emit(TerminalExited);
-                            cx.notify();
                         });
                         break;
                     }
@@ -619,9 +616,7 @@ impl TerminalView {
             content_revision: 0,
             search_generation: 0,
             search_reveal: false,
-            default_cursor_shape: CursorShape::Underline,
-            default_cursor_blink: false,
-            cursor_visible: true,
+            default_cursor_style: DEFAULT_CURSOR_STYLE,
             cursor_blink_task: None,
             renderer,
             focus_handle,
@@ -873,6 +868,7 @@ impl TerminalView {
     pub fn set_input_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.input_enabled = enabled && !self.exited;
         if !self.input_enabled {
+            self.reset_cursor_blink();
             self.marked.clear();
             self.selecting = false;
         }
@@ -1377,13 +1373,8 @@ impl TerminalView {
         self.renderer.palette = config.colors.clone();
 
         if self.config.scrollback != config.scrollback {
-            self.state.update_preferences(
-                config.scrollback,
-                alacritty_terminal::vte::ansi::CursorStyle {
-                    shape: self.default_cursor_shape,
-                    blinking: self.default_cursor_blink,
-                },
-            );
+            self.state
+                .update_preferences(config.scrollback, self.default_cursor_style);
             self.content_changed(cx);
         }
 
@@ -1394,16 +1385,69 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Set the default cursor; DECSCUSR from terminal applications can override it.
+    /// Set the emulator's default cursor style for use when the program resets its cursor.
     pub fn set_cursor_style(&mut self, shape: CursorShape, blinking: bool, cx: &mut Context<Self>) {
-        self.default_cursor_shape = shape;
-        self.default_cursor_blink = blinking;
-        self.cursor_visible = true;
-        self.state.update_preferences(
-            self.config.scrollback,
-            alacritty_terminal::vte::ansi::CursorStyle { shape, blinking },
-        );
+        let style = CursorStyle { shape, blinking };
+        if self.default_cursor_style != style {
+            self.state.update_preferences(self.config.scrollback, style);
+            self.default_cursor_style = style;
+        }
+        self.reset_cursor_blink();
         cx.notify();
+    }
+
+    /// Apply the user's blink setting and optional fixed shape to the running view.
+    /// With no fixed shape, terminal programs can still switch shapes (e.g. in vi mode).
+    pub fn set_cursor_preferences(
+        &mut self,
+        shape: Option<CursorShape>,
+        blinking: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.renderer.set_cursor_preferences(shape, blinking);
+        self.set_cursor_style(shape.unwrap_or(DEFAULT_CURSOR_STYLE.shape), blinking, cx);
+    }
+
+    fn reset_cursor_blink(&mut self) {
+        self.cursor_blink_task = None;
+        self.renderer.cursor_visible = true;
+    }
+
+    fn should_blink(&self, window: &Window) -> bool {
+        self.input_enabled
+            && window.is_window_active()
+            && self.focus_handle.is_focused(window)
+            && self.state.with_term(|term| {
+                self.renderer
+                    .cursor_style(term)
+                    .is_some_and(|style| style.blinking)
+            })
+    }
+
+    fn sync_cursor_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.should_blink(window) {
+            self.reset_cursor_blink();
+        } else if self.cursor_blink_task.is_none() {
+            self.cursor_blink_task = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(CURSOR_BLINK_INTERVAL).await;
+                    let running = this.update_in(cx, |view, window, cx| {
+                        let blinking = view.should_blink(window);
+                        if blinking {
+                            view.renderer.cursor_visible = !view.renderer.cursor_visible;
+                        } else {
+                            // A background tab may not have rendered since losing focus.
+                            view.reset_cursor_blink();
+                        }
+                        cx.notify();
+                        blinking
+                    });
+                    if !running.unwrap_or(false) {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     /// Calculate terminal dimensions from pixel bounds and cell size.
@@ -1427,28 +1471,7 @@ impl Render for TerminalView {
         // Process any pending events
         self.process_events(window, cx);
 
-        let should_blink = self.input_enabled
-            && !self.exited
-            && self.focus_handle.is_focused(window)
-            && self.state.with_term(|term| {
-                term.cursor_style().blinking
-                    && term.mode().contains(TermMode::SHOW_CURSOR)
-                    && term.grid().display_offset() == 0
-            });
-        if should_blink && self.cursor_blink_task.is_none() {
-            self.cursor_blink_task = Some(cx.spawn_in(window, async move |this, cx| {
-                Timer::after(Duration::from_millis(530)).await;
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.cursor_blink_task = None;
-                    this.cursor_visible = !this.cursor_visible;
-                    cx.notify();
-                });
-            }));
-        } else if !should_blink {
-            self.cursor_blink_task = None;
-            self.cursor_visible = true;
-        }
-        self.renderer.cursor_visible = self.cursor_visible;
+        self.sync_cursor_blink(window, cx);
 
         // Get terminal state and renderer for rendering
         let state_arc = self.state.term_arc();
