@@ -13,12 +13,15 @@ pub use local::local_shell;
 pub use sftp::{
     BatchProgress, BatchReport, JobResult, RemoteDirectory, RemoteEntry, RemoteEntryKind,
     ResumeStore, SftpError, SftpHandle, SftpOperation, TransferJob, TransferProgress,
+    TransferStage,
 };
 pub use ssh::{
     connect_ssh, connect_ssh_with_progress, SshAuth, SshConfig, SshConnectError, SshConnectStage,
 };
 pub use tunnel::{TunnelError, TunnelHandle, TunnelKind, TunnelSpec, TunnelState, TunnelStatus};
-pub use zmodem::{with_zmodem, ZmodemDirection, ZmodemEvent, ZmodemHandle, ZmodemSummary};
+pub use zmodem::{
+    with_zmodem, InputStatus, ZmodemDirection, ZmodemEvent, ZmodemHandle, ZmodemSummary,
+};
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -98,8 +101,8 @@ pub enum SessionError {
     UnknownHostKey(HostKey),
     #[error("SSH HOST KEY CHANGED for {}:{}; expected {}, received {}", .expected.host, .expected.port, .expected.fingerprint, .received.fingerprint)]
     HostKeyChanged {
-        expected: HostKey,
-        received: HostKey,
+        expected: Box<HostKey>,
+        received: Box<HostKey>,
     },
     #[error("SSH authentication failed; check the username and credential")]
     Authentication,

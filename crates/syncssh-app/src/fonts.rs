@@ -7,17 +7,23 @@ pub const BUNDLED_FONT_FAMILY: &str = "JetBrainsMono Nerd Font Mono";
 /// Query the OS font database rather than GPUI's list, which also contains
 /// synthetic fallback names for fonts that may not actually be installed.
 pub fn installed_families(text_system: &TextSystem) -> Vec<String> {
-    let mut names = font_kit::source::SystemSource::new()
-        .all_families()
-        .unwrap_or_else(|_| text_system.all_font_names());
-    names.retain(|name| !name.starts_with('.'));
-    names.push(BUNDLED_FONT_FAMILY.into());
-    if cfg!(target_os = "linux") {
-        names.push("monospace".into());
-    }
-    names.sort_by_key(|name| name.to_lowercase());
-    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    names
+    // Platform font enumeration can block; reuse the result across settings panels.
+    static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FAMILIES
+        .get_or_init(|| {
+            let mut names = font_kit::source::SystemSource::new()
+                .all_families()
+                .unwrap_or_else(|_| text_system.all_font_names());
+            names.retain(|name| !name.starts_with('.'));
+            names.push(BUNDLED_FONT_FAMILY.into());
+            if cfg!(target_os = "linux") {
+                names.push("monospace".into());
+            }
+            names.sort_by_key(|name| name.to_lowercase());
+            names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            names
+        })
+        .clone()
 }
 
 /// Both defaults are system-provided monospaced fonts. CJK coverage is supplied

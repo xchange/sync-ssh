@@ -1,19 +1,26 @@
 //! A dedicated transport writer keeps OS-level PTY writes off both GPUI and the
 //! protocol worker. Requests are bounded and carry an epoch so cancellation can
 //! discard stale data before it reaches the shell.
-use super::{Shared, ABORT, CHUNK, TICK};
+use super::{Shared, ZmodemHandle, ABORT, CHUNK, TICK};
 use flume::{Receiver, Sender};
 use std::{
     io::{self, Write},
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
+use tokio::sync::OwnedSemaphorePermit;
+use zeroize::Zeroizing;
+
+pub(super) enum WriteKind {
+    Protocol(Sender<io::Result<()>>),
+    // Keep the full reservation until the bytes have been written or discarded.
+    Input { _permit: OwnedSemaphorePermit },
+}
 
 pub(super) struct WriteRequest {
     pub epoch: u64,
-    pub protocol: bool,
-    pub bytes: Vec<u8>,
-    pub done: Option<Sender<io::Result<()>>>,
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub kind: WriteKind,
 }
 
 pub(super) struct AbortRequest {
@@ -33,25 +40,41 @@ impl Write for GateWriter {
         if self.0.active.load(Ordering::Acquire) != 0 {
             // Never queue keystrokes, mouse reports or VT replies to replay into
             // the shell after the transfer. The GUI separately disables input.
-            return Ok(bytes.len());
+            return Err(io::ErrorKind::WouldBlock.into());
         }
-        let n = bytes.len().min(CHUNK);
-        if n == 0 {
+        if bytes.is_empty() {
             return Ok(0);
         }
+        // A single clipboard commit (including both bracket markers) is one
+        // queue item. Never let Write::write_all enqueue only its prefix.
+        if bytes.len() > ZmodemHandle::MAX_INPUT_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let permit = self
+            .0
+            .input_budget
+            .clone()
+            .try_acquire_many_owned(bytes.len() as u32)
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
         self.0
             .writes
             .try_send(WriteRequest {
                 epoch,
-                protocol: false,
-                bytes: bytes[..n].to_vec(),
-                done: None,
+                bytes: Zeroizing::new(bytes.to_vec()),
+                kind: WriteKind::Input { _permit: permit },
             })
             .map_err(|error| match error {
                 flume::TrySendError::Full(_) => io::Error::from(io::ErrorKind::WouldBlock),
                 flume::TrySendError::Disconnected(_) => io::Error::from(io::ErrorKind::BrokenPipe),
             })?;
-        Ok(n)
+        // Closing can race the reservation. A request admitted after the
+        // worker's final drain has no completion notification of its own.
+        if self.0.write_failed.load(Ordering::Acquire) {
+            self.0
+                .input_status
+                .send_modify(|s| s.failures = s.failures.saturating_add(1));
+        }
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -69,7 +92,7 @@ fn request_valid(shared: &Shared, request: &WriteRequest) -> bool {
     if shared.closed.load(Ordering::Acquire) {
         return false;
     }
-    if request.protocol {
+    if matches!(request.kind, WriteKind::Protocol(_)) {
         shared.active.load(Ordering::Acquire) == request.epoch
             && shared.cancelled.load(Ordering::Acquire) != request.epoch
     } else {
@@ -84,6 +107,7 @@ pub(super) fn run(
     writes: Receiver<WriteRequest>,
     aborts: Receiver<AbortRequest>,
 ) {
+    let mut discarded = false;
     while !shared.closed.load(Ordering::Acquire) {
         if let Ok(abort) = aborts.try_recv() {
             if !send_abort(&mut *writer, &shared, abort) {
@@ -99,25 +123,70 @@ pub(super) fn run(
         // An abort arriving while recv was waiting still precedes queued data.
         if let Ok(abort) = aborts.try_recv() {
             if !send_abort(&mut *writer, &shared, abort) {
+                discarded = matches!(request.kind, WriteKind::Input { .. });
                 break;
             }
         }
-        let result = write_packet(&mut *writer, &request.bytes, || {
-            request_valid(&shared, &request)
-        });
-        let fatal = fatal_write(&result);
-        if let Some(done) = request.done {
-            let _ = done.send(result);
+        let total = request.bytes.len();
+        let report = matches!(request.kind, WriteKind::Input { .. }) && total > CHUNK;
+        let result = write_packet(
+            &mut *writer,
+            &request.bytes,
+            || request_valid(&shared, &request),
+            |offset| {
+                if report {
+                    shared
+                        .input_status
+                        .send_modify(|s| s.progress = Some((offset, total)));
+                }
+            },
+        );
+        let mut fatal = fatal_write(&result);
+        match request.kind {
+            WriteKind::Protocol(done) => {
+                let _ = done.send(result);
+            }
+            WriteKind::Input { .. } => {
+                // An interrupted epoch may resume after ZMODEM. A stalled or
+                // broken transport must not receive later commands out of order.
+                fatal |= result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
+                if report || result.is_err() {
+                    shared.input_status.send_modify(|status| {
+                        status.progress = None;
+                        if result.is_err() {
+                            status.failures = status.failures.saturating_add(1);
+                        }
+                    });
+                }
+            }
         }
         if fatal {
             shared.write_failed.store(true, Ordering::Release);
             break;
         }
     }
+    // Flume retains queued items while a sender exists, even after the last
+    // receiver exits. Discard unsent input promptly and surface its uncertainty.
+    shared.write_failed.store(true, Ordering::Release);
+    while let Ok(request) = writes.try_recv() {
+        discarded |= matches!(request.kind, WriteKind::Input { .. });
+    }
+    if discarded {
+        shared
+            .input_status
+            .send_modify(|s| s.failures = s.failures.saturating_add(1));
+    }
 }
 
 fn send_abort(writer: &mut dyn Write, shared: &Shared, abort: AbortRequest) -> bool {
-    let result = write_packet(writer, ABORT, || !shared.closed.load(Ordering::Acquire));
+    let result = write_packet(
+        writer,
+        ABORT,
+        || !shared.closed.load(Ordering::Acquire),
+        |_| {},
+    );
     let fatal = fatal_write(&result);
     let _ = abort.done.send(result);
     if fatal {
@@ -135,9 +204,16 @@ fn fatal_write(result: &io::Result<()>) -> bool {
     })
 }
 
-fn write_packet(writer: &mut dyn Write, bytes: &[u8], valid: impl Fn() -> bool) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn write_packet(
+    writer: &mut dyn Write,
+    bytes: &[u8],
+    valid: impl Fn() -> bool,
+    mut progress: impl FnMut(usize),
+) -> io::Result<()> {
+    const STALL_TIMEOUT: Duration = Duration::from_secs(20);
+    let mut deadline = Instant::now() + STALL_TIMEOUT;
     let mut offset = 0;
+    progress(offset);
     loop {
         if !valid() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -146,13 +222,20 @@ fn write_packet(writer: &mut dyn Write, bytes: &[u8], valid: impl Fn() -> bool) 
             return Err(io::ErrorKind::TimedOut.into());
         }
         let result = if offset < bytes.len() {
-            writer.write(&bytes[offset..]).and_then(|n| {
-                if n == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                offset += n;
-                Ok(false)
-            })
+            writer
+                .write(&bytes[offset..(offset + CHUNK).min(bytes.len())])
+                .and_then(|n| {
+                    if n == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                    let previous = offset;
+                    offset += n;
+                    deadline = Instant::now() + STALL_TIMEOUT;
+                    if offset / CHUNK != previous / CHUNK {
+                        progress(offset);
+                    }
+                    Ok(false)
+                })
         } else {
             writer.flush().map(|()| true)
         };
@@ -171,7 +254,7 @@ fn write_packet(writer: &mut dyn Write, bytes: &[u8], valid: impl Fn() -> bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zmodem::Wire;
+    use crate::zmodem::{InputStatus, Wire};
     use std::sync::{
         atomic::{AtomicBool, AtomicU64},
         Mutex,
@@ -203,19 +286,129 @@ mod tests {
         }
     }
 
-    #[test]
-    fn blocked_os_write_does_not_block_cancel_and_abort_precedes_fresh_input() {
-        let (writes, write_rx) = flume::bounded(4);
+    fn channels(capacity: usize) -> (Arc<Shared>, Receiver<WriteRequest>, Receiver<AbortRequest>) {
+        let (writes, write_rx) = flume::bounded(capacity);
         let (aborts, abort_rx) = flume::bounded(1);
         let shared = Arc::new(Shared {
             writes,
+            input_budget: Arc::new(tokio::sync::Semaphore::new(ZmodemHandle::MAX_INPUT_BYTES)),
+            input_status: tokio::sync::watch::channel(InputStatus::default()).0,
             aborts,
-            active: AtomicU64::new(1),
-            epoch: AtomicU64::new(1),
+            active: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             write_failed: AtomicBool::new(false),
         });
+        (shared, write_rx, abort_rx)
+    }
+
+    #[test]
+    fn whole_paste_reserved_before_sending_and_queue_pressure_leaks_no_prefix() {
+        let (shared, writes, aborts) = channels(1);
+        let mut gate = GateWriter(shared.clone());
+        let (entered, started) = flume::bounded(1);
+        let (release, unblock) = flume::bounded(1);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = BlockedWriter {
+            entered,
+            release: unblock,
+            captured: captured.clone(),
+            first: true,
+        };
+        let actor_shared = shared.clone();
+        let actor = std::thread::spawn(move || run(Box::new(writer), actor_shared, writes, aborts));
+        let paste = format!("\x1b[200~{}\x1b[201~", "a".repeat(256 * 1024));
+        gate.write_all(paste.as_bytes()).unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            shared.input_status.borrow().progress,
+            Some((0, paste.len()))
+        );
+        let budget = ZmodemHandle::MAX_INPUT_BYTES;
+        assert_eq!(
+            shared.input_budget.available_permits(),
+            budget - paste.len()
+        );
+        assert_eq!(
+            gate.write_all(&vec![b'x'; budget + 1]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            gate.write_all(&vec![b'x'; budget - paste.len() + 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        gate.write_all("中文".as_bytes()).unwrap();
+        assert_eq!(
+            gate.write_all(paste.as_bytes()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            shared.input_budget.available_permits(),
+            budget - paste.len() - "中文".len()
+        );
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while shared.input_budget.available_permits() != budget && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        shared.closed.store(true, Ordering::Release);
+        actor.join().unwrap();
+        assert_eq!(shared.input_budget.available_permits(), budget);
+        assert_eq!(*shared.input_status.borrow(), InputStatus::default());
+        assert_eq!(*captured.lock().unwrap(), format!("{paste}中文").as_bytes());
+    }
+
+    #[test]
+    fn stalled_input_reports_uncertain_delivery_and_discards_following_keys() {
+        struct StalledWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for StalledWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(bytes.len() <= CHUNK);
+                let mut written = self.0.lock().unwrap();
+                if !written.is_empty() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                written.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (shared, writes, aborts) = channels(2);
+        let mut gate = GateWriter(shared.clone());
+        let status = shared.input_status.subscribe();
+        gate.write_all(&vec![b'x'; CHUNK * 2]).unwrap();
+        gate.write_all(b"following keys").unwrap();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        run(
+            Box::new(StalledWriter(bytes.clone())),
+            shared.clone(),
+            writes,
+            aborts,
+        );
+        assert!(status.has_changed().unwrap());
+        assert!(status.borrow().failures > 0);
+        assert!(status.borrow().progress.is_none());
+        assert_eq!(*bytes.lock().unwrap(), vec![b'x'; CHUNK]);
+        assert_eq!(
+            shared.input_budget.available_permits(),
+            ZmodemHandle::MAX_INPUT_BYTES
+        );
+        assert_eq!(
+            gate.write_all(b"new").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn blocked_os_write_does_not_block_cancel_and_abort_precedes_fresh_input() {
+        let (shared, write_rx, abort_rx) = channels(4);
+        shared.active.store(1, Ordering::Release);
+        shared.epoch.store(1, Ordering::Release);
         let (entered, started) = flume::bounded(1);
         let (release, unblock) = flume::bounded(1);
         let captured = Arc::new(Mutex::new(Vec::new()));
@@ -250,9 +443,8 @@ mod tests {
             .writes
             .send(WriteRequest {
                 epoch: 1,
-                protocol: true,
-                bytes: b"obsolete queued data".to_vec(),
-                done: None,
+                bytes: Zeroizing::new(b"obsolete queued data".to_vec()),
+                kind: WriteKind::Protocol(flume::bounded(1).0),
             })
             .unwrap();
         shared.cancelled.store(1, Ordering::Release);

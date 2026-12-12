@@ -206,8 +206,8 @@ impl KnownHosts {
             None => Err(SessionError::UnknownHostKey(key)),
             Some(old) if old.key == key.key => Ok(()),
             Some(old) => Err(SessionError::HostKeyChanged {
-                expected: old.clone(),
-                received: key,
+                expected: Box::new(old.clone()),
+                received: Box::new(key),
             }),
         }
     }

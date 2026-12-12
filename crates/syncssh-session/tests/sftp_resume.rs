@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use support::{Fixture, Options};
-use syncssh_session::{connect_ssh, ResumeStore, SftpError, TransferJob};
+use syncssh_session::{connect_ssh, ResumeStore, SftpError, TransferJob, TransferStage};
 fn token() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
@@ -59,11 +59,32 @@ fn explicit_upload_and_download_resume_after_reconnect_verify_prefix_and_never_o
     let h = terminal.sftp.clone().unwrap();
     let first = Arc::new(AtomicU64::new(u64::MAX));
     let seen = first.clone();
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
     h.transfer_resumable(up, store.clone(), token(), move |p| {
+        progress_tx.send(p).unwrap();
         let _ = seen.compare_exchange(u64::MAX, p.transferred, Ordering::AcqRel, Ordering::Acquire);
     })
     .unwrap();
     assert_eq!(first.load(Ordering::Acquire), offset);
+    let progress: Vec<_> = progress_rx.try_iter().collect();
+    let mut stages: Vec<_> = progress.iter().map(|event| event.stage).collect();
+    stages.dedup();
+    assert_eq!(
+        stages,
+        [
+            TransferStage::VerifyPrefix,
+            TransferStage::RebuildPrefix,
+            TransferStage::Continue,
+            TransferStage::VerifySource
+        ]
+    );
+    assert_eq!(
+        progress.last().unwrap().payload_bytes,
+        payload.len() as u64 + offset
+    );
+    assert!(progress
+        .windows(2)
+        .all(|pair| pair[0].payload_bytes <= pair[1].payload_bytes));
     assert_eq!(
         fs::read(server.root.path().join("续传.bin")).unwrap(),
         payload
@@ -101,11 +122,31 @@ fn explicit_upload_and_download_resume_after_reconnect_verify_prefix_and_never_o
     let h = terminal.sftp.clone().unwrap();
     let first = Arc::new(AtomicU64::new(u64::MAX));
     let seen = first.clone();
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
     h.transfer_resumable(down, store, token(), move |p| {
+        progress_tx.send(p).unwrap();
         let _ = seen.compare_exchange(u64::MAX, p.transferred, Ordering::AcqRel, Ordering::Acquire);
     })
     .unwrap();
     assert_eq!(first.load(Ordering::Acquire), offset);
+    let progress: Vec<_> = progress_rx.try_iter().collect();
+    let mut stages: Vec<_> = progress.iter().map(|event| event.stage).collect();
+    stages.dedup();
+    assert_eq!(
+        stages,
+        [
+            TransferStage::VerifyPrefix,
+            TransferStage::Continue,
+            TransferStage::VerifySource
+        ]
+    );
+    assert_eq!(
+        progress.last().unwrap().payload_bytes,
+        payload.len() as u64 * 2
+    );
+    assert!(progress
+        .windows(2)
+        .all(|pair| pair[0].payload_bytes <= pair[1].payload_bytes));
     assert_eq!(fs::read(destination).unwrap(), payload);
     assert!(!local_partial.exists());
 }

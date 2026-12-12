@@ -84,7 +84,7 @@ pub struct InputPulse;
 
 /// The transport rejected some input; no typed bytes are exposed.
 #[derive(Clone, Copy)]
-pub struct InputWriteError;
+pub struct InputWriteError(pub std::io::ErrorKind);
 
 /// Emitted as soon as the output reader finishes, including in background tabs.
 #[derive(Clone, Copy)]
@@ -96,6 +96,112 @@ pub struct SearchChanged;
 actions!(syncssh_terminal, [TerminalTab, TerminalBackTab]);
 struct TerminalKeyBindings;
 impl Global for TerminalKeyBindings {}
+
+#[derive(Clone, Copy)]
+struct Interaction {
+    // The parent can suspend even local interaction while a modal is open.
+    enabled: bool,
+    exited: bool,
+}
+
+impl Interaction {
+    fn writable(self) -> bool {
+        self.enabled && !self.exited
+    }
+
+    fn mouse_reporting(self, mode: TermMode, shift: bool) -> bool {
+        self.writable() && !shift && mode.intersects(TermMode::MOUSE_MODE)
+    }
+}
+
+/// Encode a single commit without making unbounded intermediate copies of
+/// clipboard content. The transport limit includes the paste delimiters.
+fn paste_bytes(text: &str, bracketed: bool, limit: usize) -> Result<Vec<u8>, std::io::ErrorKind> {
+    const BEGIN: &[u8] = b"\x1b[200~";
+    const END: &[u8] = b"\x1b[201~";
+    let framing = if bracketed {
+        BEGIN.len() + END.len()
+    } else {
+        0
+    };
+    if framing > limit {
+        return Err(std::io::ErrorKind::InvalidInput);
+    }
+    let mut bytes = Vec::with_capacity(text.len().saturating_add(framing).min(limit));
+    if bracketed {
+        bytes.extend_from_slice(BEGIN);
+    }
+    let content_end = limit - if bracketed { END.len() } else { 0 };
+    let mut previous = None;
+    for byte in text.bytes() {
+        let skip = if bracketed {
+            byte == 0x1b
+        } else {
+            previous == Some(b'\r') && byte == b'\n'
+        };
+        previous = Some(byte);
+        if skip {
+            continue;
+        }
+        if bytes.len() >= content_end {
+            return Err(std::io::ErrorKind::InvalidInput);
+        }
+        bytes.push(if !bracketed && byte == b'\n' {
+            b'\r'
+        } else {
+            byte
+        });
+    }
+    if bracketed {
+        bytes.extend_from_slice(END);
+    }
+    Ok(bytes)
+}
+
+/// Only callbacks that require a Window wait for paint. Keep at most one of
+/// each while a tab is hidden, and drain protocol events after every input block.
+#[derive(Default)]
+struct PendingUiEvents {
+    bell: bool,
+    title: Option<String>,
+    clipboard: Option<String>,
+    exit: bool,
+}
+
+impl PendingUiEvents {
+    fn drain(
+        &mut self,
+        events: &mpsc::Receiver<TerminalEvent>,
+        state: &TerminalState,
+        palette: &ColorPalette,
+        store_clipboard: bool,
+    ) -> String {
+        // Batch device responses for the block without reordering them.
+        let mut replies = String::new();
+        for event in events.try_iter() {
+            match event {
+                TerminalEvent::PtyWrite(data) => replies.push_str(&data),
+                TerminalEvent::ColorRequest(request) => {
+                    if let Some(reply) =
+                        state.with_term(|term| request.reply(palette, term.colors()))
+                    {
+                        replies.push_str(&reply);
+                    }
+                }
+                TerminalEvent::Bell => self.bell = true,
+                TerminalEvent::Title(title) => self.title = Some(title),
+                TerminalEvent::ClipboardStore(text) if store_clipboard => {
+                    self.clipboard = Some(text)
+                }
+                TerminalEvent::Exit => self.exit = true,
+                TerminalEvent::Wakeup
+                | TerminalEvent::ClipboardLoad
+                | TerminalEvent::ClipboardStore(_) => {}
+            }
+        }
+        replies
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Geometry {
@@ -428,10 +534,10 @@ pub struct TerminalView {
     geometry: Rc<Cell<Geometry>>,
     selecting: bool,
     copy_on_select: bool,
+    paste_limit: usize,
     marked: String,
     scroll_remainder: f32,
-    input_enabled: bool,
-    exited: bool,
+    interaction: Interaction,
     search_options: Option<SearchOptions>,
     search_summary: SearchSummary,
     search_task: Option<Task<()>>,
@@ -452,6 +558,7 @@ pub struct TerminalView {
 
     /// Receiver for terminal events from the event proxy
     event_rx: mpsc::Receiver<TerminalEvent>,
+    pending_ui: PendingUiEvents,
 
     /// Configuration used to create this terminal
     config: TerminalConfig,
@@ -480,6 +587,11 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
+    /// Width of a measured terminal cell, for host layout decisions.
+    pub fn cell_width(&self) -> Pixels {
+        self.renderer.cell_width
+    }
+
     /// Create a new terminal with provided I/O streams.
     ///
     /// This method initializes a new terminal emulator with the given stdin writer
@@ -524,9 +636,6 @@ impl TerminalView {
         }
         // Create event channel for terminal events
         let (event_tx, event_rx) = mpsc::channel();
-
-        // Clone event_tx for the reader task to send Exit event when PTY closes
-        let exit_event_tx = event_tx.clone();
 
         // Create event proxy for alacritty
         let event_proxy = GpuiEventProxy::new(event_tx);
@@ -578,6 +687,15 @@ impl TerminalView {
                         // Process bytes and notify the view
                         let result = this.update(cx, |view: &mut Self, cx: &mut Context<Self>| {
                             view.state.process_bytes(&bytes);
+                            let replies = view.pending_ui.drain(
+                                &view.event_rx,
+                                &view.state,
+                                &view.config.colors,
+                                view.clipboard_store_callback.is_some(),
+                            );
+                            if !replies.is_empty() {
+                                view.write_pty_response(&replies);
+                            }
                             view.content_changed(cx);
                             cx.notify();
                         });
@@ -587,12 +705,12 @@ impl TerminalView {
                         }
                     }
                     Err(_) => {
-                        // Channel closed - PTY has finished, send Exit event
-                        let _ = exit_event_tx.send(TerminalEvent::Exit);
-                        // Notify view to process the Exit event
+                        // EOF permanently prohibits writes, even when a modal
+                        // later releases its temporary interaction gate.
                         let _ = this.update(cx, |view, cx: &mut Context<Self>| {
-                            view.exited = true;
-                            view.set_input_enabled(false, cx);
+                            view.interaction.exited = true;
+                            view.pending_ui.exit = true;
+                            view.set_input_enabled(view.interaction.enabled, cx);
                             cx.emit(TerminalExited);
                         });
                         break;
@@ -606,10 +724,13 @@ impl TerminalView {
             geometry: Rc::new(Cell::new(Geometry::default())),
             selecting: false,
             copy_on_select: false,
+            paste_limit: usize::MAX,
             marked: String::new(),
             scroll_remainder: 0.0,
-            input_enabled: true,
-            exited: false,
+            interaction: Interaction {
+                enabled: true,
+                exited: false,
+            },
             search_options: None,
             search_summary: SearchSummary::default(),
             search_task: None,
@@ -622,6 +743,7 @@ impl TerminalView {
             focus_handle,
             stdin_writer,
             event_rx,
+            pending_ui: PendingUiEvents::default(),
             config,
             _reader_task: reader_task,
             resize_callback: None,
@@ -814,14 +936,15 @@ impl TerminalView {
     /// to the stdin writer. If a key handler is set and returns true, the event
     /// is consumed and not sent to the terminal.
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.input_enabled {
+        if !self.interaction.enabled {
             cx.stop_propagation();
             return;
         }
-        if self
-            .key_handler
-            .as_ref()
-            .is_some_and(|handler| handler(event))
+        if self.interaction.writable()
+            && self
+                .key_handler
+                .as_ref()
+                .is_some_and(|handler| handler(event))
         {
             return;
         }
@@ -835,6 +958,10 @@ impl TerminalView {
             if let Some(text) = self.state.with_term(|term| term.selection_to_string()) {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            cx.stop_propagation();
+            return;
+        }
+        if !self.interaction.writable() {
             cx.stop_propagation();
             return;
         }
@@ -866,8 +993,8 @@ impl TerminalView {
 
     /// Gate every user-originating transport write, including native IME commits.
     pub fn set_input_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.input_enabled = enabled && !self.exited;
-        if !self.input_enabled {
+        self.interaction.enabled = enabled;
+        if !self.interaction.writable() {
             self.reset_cursor_blink();
             self.marked.clear();
             self.selecting = false;
@@ -881,33 +1008,39 @@ impl TerminalView {
     }
 
     fn send_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        if !self.input_enabled {
+        if !self.interaction.writable() {
             return;
         }
-        self.state.with_term_mut(|term| {
-            term.scroll_display(Scroll::Bottom);
-            term.selection = None;
-        });
         let mut writer = self.stdin_writer.lock();
         let result = writer.write_all(bytes).and_then(|_| writer.flush());
         drop(writer);
-        if result.is_ok() {
-            cx.emit(InputPulse);
-        } else {
-            cx.emit(InputWriteError);
+        match result {
+            Ok(()) => {
+                self.state.with_term_mut(|term| {
+                    term.scroll_display(Scroll::Bottom);
+                    term.selection = None;
+                });
+                cx.emit(InputPulse);
+            }
+            Err(error) => cx.emit(InputWriteError(error.kind())),
         }
         cx.notify();
     }
 
+    /// Set the maximum encoded bytes sent in a single clipboard commit.
+    pub fn with_paste_limit(mut self, bytes: usize) -> Self {
+        self.paste_limit = bytes;
+        self
+    }
+
     pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.state.mode().contains(TermMode::BRACKETED_PASTE) {
-            let cleaned = text.replace('\x1b', "");
-            self.send_input(format!("\x1b[200~{cleaned}\x1b[201~").as_bytes(), cx);
-        } else {
-            self.send_input(
-                text.replace("\r\n", "\r").replace('\n', "\r").as_bytes(),
-                cx,
-            );
+        if !self.interaction.writable() {
+            return;
+        }
+        let bracketed = self.state.mode().contains(TermMode::BRACKETED_PASTE);
+        match paste_bytes(text, bracketed, self.paste_limit) {
+            Ok(bytes) => self.send_input(&bytes, cx),
+            Err(kind) => cx.emit(InputWriteError(kind)),
         }
     }
 
@@ -935,11 +1068,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input_enabled {
+        if !self.interaction.enabled {
             return;
         }
         window.focus(&self.focus_handle);
-        if !event.modifiers.shift && self.state.mode().intersects(TermMode::MOUSE_MODE) {
+        if self
+            .interaction
+            .mouse_reporting(self.state.mode(), event.modifiers.shift)
+        {
             self.report_mouse(
                 event.position,
                 match event.button {
@@ -975,7 +1111,7 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.input_enabled {
+        if !self.interaction.enabled {
             return;
         }
         if self.selecting && event.button == MouseButton::Left {
@@ -984,8 +1120,9 @@ impl TerminalView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
         } else if !self.selecting
-            && !event.modifiers.shift
-            && self.state.mode().intersects(TermMode::MOUSE_MODE)
+            && self
+                .interaction
+                .mouse_reporting(self.state.mode(), event.modifiers.shift)
         {
             self.report_mouse(
                 event.position,
@@ -1007,7 +1144,7 @@ impl TerminalView {
         released: bool,
         modifiers: Modifiers,
     ) {
-        if !self.input_enabled {
+        if !self.interaction.writable() {
             return;
         }
         let mut point = self.point_for_position(position);
@@ -1063,7 +1200,7 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input_enabled {
+        if !self.interaction.enabled {
             return;
         }
         let height = self.geometry.get().cell.height.max(px(1.));
@@ -1072,7 +1209,10 @@ impl TerminalView {
         self.scroll_remainder -= lines as f32;
         if lines != 0 {
             let mode = self.state.mode();
-            if !event.modifiers.shift && mode.intersects(TermMode::MOUSE_MODE) {
+            if self
+                .interaction
+                .mouse_reporting(mode, event.modifiers.shift)
+            {
                 for _ in 0..lines.unsigned_abs().min(16) {
                     self.report_mouse(
                         event.position,
@@ -1081,7 +1221,8 @@ impl TerminalView {
                         event.modifiers,
                     );
                 }
-            } else if !event.modifiers.shift
+            } else if self.interaction.writable()
+                && !event.modifiers.shift
                 && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
             {
                 let arrow = if lines > 0 { "up" } else { "down" };
@@ -1120,52 +1261,19 @@ impl TerminalView {
         })
     }
 
-    /// Process pending terminal events.
-    ///
-    /// This method drains all available events from the event receiver
-    /// and handles them appropriately. Note: bytes are processed in the
-    /// async reader task, not here.
     fn process_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Process terminal events (from alacritty event proxy)
-        while let Ok(event) = self.event_rx.try_recv() {
-            match event {
-                TerminalEvent::PtyWrite(data) => self.write_pty_response(&data),
-                TerminalEvent::ColorRequest(request) => {
-                    let reply = self
-                        .state
-                        .with_term(|term| request.reply(&self.config.colors, term.colors()));
-                    if let Some(reply) = reply {
-                        self.write_pty_response(&reply);
-                    }
-                }
-                TerminalEvent::Wakeup => {
-                    // Terminal has new content - already handled by async task
-                }
-                TerminalEvent::Bell => {
-                    if let Some(ref callback) = self.bell_callback {
-                        callback(window, cx);
-                    }
-                }
-                TerminalEvent::Title(title) => {
-                    if let Some(ref callback) = self.title_callback {
-                        callback(window, cx, &title);
-                    }
-                }
-                TerminalEvent::ClipboardStore(text) => {
-                    if let Some(ref callback) = self.clipboard_store_callback {
-                        callback(window, cx, &text);
-                    }
-                }
-                TerminalEvent::ClipboardLoad => {
-                    // Terminal wants to load data from clipboard
-                    // TODO: Implement clipboard integration
-                }
-                TerminalEvent::Exit => {
-                    if let Some(ref callback) = self.exit_callback {
-                        callback(window, cx);
-                    }
-                }
-            }
+        let events = std::mem::take(&mut self.pending_ui);
+        if let (true, Some(callback)) = (events.bell, &self.bell_callback) {
+            callback(window, cx);
+        }
+        if let (Some(title), Some(callback)) = (events.title, &self.title_callback) {
+            callback(window, cx, &title);
+        }
+        if let (Some(text), Some(callback)) = (events.clipboard, &self.clipboard_store_callback) {
+            callback(window, cx, &text);
+        }
+        if let (true, Some(callback)) = (events.exit, &self.exit_callback) {
+            callback(window, cx);
         }
     }
 
@@ -1185,7 +1293,7 @@ impl TerminalView {
     }
 
     pub fn is_exited(&self) -> bool {
-        self.exited
+        self.interaction.exited
     }
 
     pub fn search_summary(&self) -> &SearchSummary {
@@ -1414,7 +1522,7 @@ impl TerminalView {
     }
 
     fn should_blink(&self, window: &Window) -> bool {
-        self.input_enabled
+        self.interaction.writable()
             && window.is_window_active()
             && self.focus_handle.is_focused(window)
             && self.state.with_term(|term| {
@@ -1482,7 +1590,7 @@ impl Render for TerminalView {
         let entity = cx.entity();
         let focus = self.focus_handle.clone();
         let marked = self.marked.clone();
-        let input_enabled = self.input_enabled;
+        let input_enabled = self.interaction.writable();
 
         div()
             .size_full()
@@ -1624,9 +1732,6 @@ impl Render for TerminalView {
     }
 }
 
-// Tests are omitted due to macro expansion issues with the test attribute
-// in this configuration. Integration tests can be added separately.
-
 impl EventEmitter<InputPulse> for TerminalView {}
 impl EventEmitter<InputWriteError> for TerminalView {}
 impl EventEmitter<TerminalExited> for TerminalView {}
@@ -1683,7 +1788,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.input_enabled {
+        if !self.interaction.writable() {
             return;
         }
         self.marked = text.to_owned();
@@ -1705,5 +1810,107 @@ impl EntityInputHandler for TerminalView {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         Some(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ColorPalette, GpuiEventProxy, Interaction, PendingUiEvents, TermMode, TerminalState,
+        paste_bytes,
+    };
+    use alacritty_terminal::{
+        grid::Scroll,
+        index::{Column, Line, Point, Side},
+        selection::{Selection, SelectionType},
+    };
+    use std::sync::mpsc;
+
+    #[test]
+    fn clipboard_limit_applies_to_complete_plain_and_bracketed_commits() {
+        let text = "中文\r\n\nB\rC";
+        let plain = "中文\r\rB\rC";
+        assert_eq!(
+            paste_bytes(text, false, plain.len()).unwrap(),
+            plain.as_bytes()
+        );
+        assert_eq!(
+            paste_bytes(text, false, plain.len() - 1),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
+        let bracketed = "\x1b[200~中文\r\n[201~\x1b[201~";
+        let raw = "中文\r\n\x1b[201~";
+        assert_eq!(
+            paste_bytes(raw, true, bracketed.len()).unwrap(),
+            bracketed.as_bytes()
+        );
+        assert_eq!(
+            paste_bytes(raw, true, bracketed.len() - 1),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            paste_bytes("", true, 11),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn hidden_terminal_answers_queries_without_paint_and_coalesces_ui_events() {
+        let (tx, rx) = mpsc::channel();
+        let mut terminal = TerminalState::new(30, 4, GpuiEventProxy::new(tx));
+        let mut events = PendingUiEvents::default();
+        let palette = ColorPalette::builder().background(10, 16, 28).build();
+        terminal.process_bytes(b"ok\x1b[6n\x1b]11;?\x07");
+        let replies = events.drain(&rx, &terminal, &palette, false);
+        assert_eq!(replies, "\x1b[1;3R\x1b]11;rgb:0a0a/1010/1c1c\x07");
+        for n in 0..1_000 {
+            terminal.process_bytes(format!("\x07\x1b]2;title-{n}\x07").as_bytes());
+            assert!(events.drain(&rx, &terminal, &palette, false).is_empty());
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(events.bell);
+        assert_eq!(events.title.as_deref(), Some("title-999"));
+        assert!(events.clipboard.is_none());
+    }
+
+    #[test]
+    fn exited_mouse_tracking_program_allows_local_history_without_transport_writes() {
+        let (tx, rx) = mpsc::channel();
+        let mut terminal = TerminalState::new_with_scrollback(30, 2, 8, GpuiEventProxy::new(tx));
+        terminal.process_bytes(b"last error\r\nline two\r\nline three\x1b[?1000h");
+        let mut interaction = Interaction {
+            enabled: true,
+            exited: false,
+        };
+        assert!(interaction.mouse_reporting(terminal.mode(), false));
+        interaction.exited = true;
+        assert!(interaction.enabled);
+        assert!(!interaction.writable());
+        assert!(!interaction.mouse_reporting(terminal.mode(), false));
+        assert!(terminal.mode().intersects(TermMode::MOUSE_MODE));
+        terminal.with_term_mut(|term| {
+            term.scroll_display(Scroll::Delta(1));
+            assert_eq!(term.grid().display_offset(), 1);
+            let mut selection = Selection::new(
+                SelectionType::Simple,
+                Point::new(Line(-1), Column(0)),
+                Side::Left,
+            );
+            selection.update(Point::new(Line(-1), Column(9)), Side::Right);
+            term.selection = Some(selection);
+        });
+        assert_eq!(
+            terminal.completed_selection_text(true).as_deref(),
+            Some("last error")
+        );
+        assert!(
+            PendingUiEvents::default()
+                .drain(&rx, &terminal, &ColorPalette::default(), false)
+                .is_empty()
+        );
+        interaction.enabled = false;
+        assert!(!interaction.writable());
+        interaction.enabled = true;
+        assert!(!interaction.writable());
     }
 }

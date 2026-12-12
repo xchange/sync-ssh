@@ -313,3 +313,71 @@ fn unsupported_sftp_does_not_close_or_reauthenticate_the_terminal() {
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     drop(terminal.guard);
 }
+
+/// Overwrite through the original path and restore its timestamp. Both the
+/// inode and the SFTP v3 second-resolution timestamp are deliberately stable.
+fn write_version(path: &std::path::Path, byte: u8) {
+    let mut file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.write_all(&vec![byte; 512 * 1024]).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+}
+
+fn same_size_rewrite(upload: bool, resumable: bool) {
+    use syncssh_session::{ResumeStore, TransferJob, TransferProgress, TransferStage};
+    let server = Fixture::new(Options::default());
+    let terminal = connect_ssh(server.config(), server.trusted(), 80, 24).unwrap();
+    let sftp = terminal.sftp.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("local.bin");
+    let remote = server.root.path().join("remote.bin");
+    let (source, destination) = if upload {
+        (local.clone(), remote)
+    } else {
+        (remote, local.clone())
+    };
+    write_version(&source, b'A');
+    let changed = Arc::new(AtomicBool::new(false));
+    let trigger = changed.clone();
+    let rewrite = move |p: TransferProgress| {
+        if p.stage == TransferStage::Transfer
+            && p.transferred > 0
+            && !trigger.swap(true, Ordering::SeqCst)
+        {
+            write_version(&source, b'B');
+        }
+    };
+    let remote = "/remote.bin".to_string();
+    let result = if resumable {
+        let job = if upload {
+            TransferJob::Upload { local, remote }
+        } else {
+            TransferJob::Download { local, remote }
+        };
+        sftp.transfer_resumable(job, ResumeStore::default(), never_cancel(), rewrite)
+    } else if upload {
+        sftp.upload(local, remote, never_cancel(), rewrite)
+    } else {
+        sftp.download(local, remote, never_cancel(), rewrite)
+    };
+    assert!(changed.load(Ordering::SeqCst));
+    assert_eq!(result, Err(SftpError::FileChanged));
+    assert!(!destination.exists());
+}
+
+#[test]
+fn same_size_upload_rewrite_is_never_published_even_with_unchanged_mtime() {
+    same_size_rewrite(true, false);
+    same_size_rewrite(true, true);
+}
+
+#[test]
+fn same_size_download_rewrite_is_never_published_even_with_unchanged_mtime() {
+    same_size_rewrite(false, false);
+    same_size_rewrite(false, true);
+}

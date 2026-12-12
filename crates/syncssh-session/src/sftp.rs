@@ -1,6 +1,9 @@
 //! SFTP over a lazily opened channel on the already authenticated SSH connection.
 //! The synchronous facade is for background workers; terminal traffic stays independent.
 mod batch;
+mod integrity;
+use integrity::Meter;
+pub use integrity::{TransferProgress, TransferStage};
 mod resume;
 pub use batch::{BatchProgress, BatchReport, JobResult, TransferJob};
 pub use resume::ResumeStore;
@@ -25,6 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const CHUNK: usize = 32 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_PATH: usize = 4096;
+const MANAGEMENT_TIMEOUT: Duration = Duration::from_secs(65);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -37,6 +41,8 @@ pub enum SftpError {
     Cancelled,
     #[error("SFTP 请求超时，请检查网络和服务器")]
     Timeout,
+    #[error("请求已提交，服务器未确认结果。请刷新目录核对后再操作")]
+    OutcomeUnknown,
     #[error("服务器未启用 SFTP 子系统，终端仍可继续使用")]
     Unsupported,
     #[error("目标已存在；为避免覆盖，请选择其他文件名")]
@@ -92,11 +98,6 @@ pub struct RemoteDirectory {
     pub path: String,
     pub entries: Vec<RemoteEntry>,
 }
-#[derive(Clone, Copy, Debug)]
-pub struct TransferProgress {
-    pub transferred: u64,
-    pub total: Option<u64>,
-}
 /// Mutations are explicit; the GUI must confirm destructive removal before submitting it.
 #[derive(Clone, Debug)]
 pub enum SftpOperation {
@@ -108,11 +109,6 @@ pub enum SftpOperation {
 }
 
 type Progress = Box<dyn Fn(TransferProgress) + Send>;
-fn report(progress: &Mutex<Progress>, value: TransferProgress) {
-    if let Ok(callback) = progress.lock() {
-        callback(value);
-    }
-}
 
 struct State {
     closed: Arc<AtomicBool>,
@@ -131,6 +127,7 @@ pub struct SftpHandle {
 }
 pub(crate) struct Request {
     kind: RequestKind,
+    submitted: Arc<AtomicBool>,
     _permit: Permit,
 }
 enum RequestKind {
@@ -147,6 +144,7 @@ enum RequestKind {
         reply: Sender<Result<RemoteEntry, SftpError>>,
     },
     Manage {
+        deadline: Instant,
         operation: SftpOperation,
         cancel: Arc<AtomicBool>,
         reply: Sender<Result<(), SftpError>>,
@@ -195,34 +193,31 @@ impl SftpHandle {
             .map_err(|_| SftpError::Busy)?;
         Ok(Permit(self.state.clone()))
     }
-    fn submit(&self, kind: RequestKind) -> Result<(), SftpError> {
+    fn submit<T>(
+        &self,
+        build: impl FnOnce(Sender<Result<T, SftpError>>) -> RequestKind,
+    ) -> Result<T, SftpError> {
+        let (reply, receiver) = flume::bounded(1);
+        let submitted = Arc::new(AtomicBool::new(false));
         let request = Request {
-            kind,
+            kind: build(reply),
+            submitted: submitted.clone(),
             _permit: self.permit()?,
         };
         self.sender.try_send(request).map_err(|e| match e {
             flume::TrySendError::Full(_) => SftpError::Busy,
             flume::TrySendError::Disconnected(_) => SftpError::Closed,
+        })?;
+        // The worker owns request deadlines. A second timeout here could
+        // report failure and leave a live worker free to mutate afterwards.
+        // On shutdown wait for an acknowledgement or the worker's drop.
+        receiver.recv().unwrap_or_else(|_| {
+            Err(if submitted.load(Ordering::Acquire) {
+                SftpError::OutcomeUnknown
+            } else {
+                SftpError::Closed
+            })
         })
-    }
-    fn wait<T>(
-        &self,
-        receiver: Receiver<Result<T, SftpError>>,
-        deadline: Option<Instant>,
-    ) -> Result<T, SftpError> {
-        loop {
-            match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(value) => return value,
-                Err(flume::RecvTimeoutError::Disconnected) => return Err(SftpError::Closed),
-                Err(flume::RecvTimeoutError::Timeout) => {}
-            }
-            if self.is_closed() {
-                return Err(SftpError::Closed);
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(SftpError::Timeout);
-            }
-        }
     }
     /// Blocking; call only from a worker thread.
     pub fn list(&self, path: String) -> Result<RemoteDirectory, SftpError> {
@@ -234,13 +229,11 @@ impl SftpHandle {
         cancel: Arc<AtomicBool>,
     ) -> Result<RemoteDirectory, SftpError> {
         validate_path(&path)?;
-        let (reply, receiver) = flume::bounded(1);
-        self.submit(RequestKind::List {
+        self.submit(|reply| RequestKind::List {
             path,
             cancel,
             reply,
-        })?;
-        self.wait(receiver, Some(Instant::now() + Duration::from_secs(65)))
+        })
     }
     pub fn metadata(
         &self,
@@ -248,26 +241,23 @@ impl SftpHandle {
         cancel: Arc<AtomicBool>,
     ) -> Result<RemoteEntry, SftpError> {
         validate_path(&path)?;
-        let (reply, receiver) = flume::bounded(1);
-        self.submit(RequestKind::Metadata {
+        self.submit(|reply| RequestKind::Metadata {
             path,
             cancel,
             reply,
-        })?;
-        self.wait(receiver, Some(Instant::now() + Duration::from_secs(65)))
+        })
     }
     pub fn manage(
         &self,
         operation: SftpOperation,
         cancel: Arc<AtomicBool>,
     ) -> Result<(), SftpError> {
-        let (reply, receiver) = flume::bounded(1);
-        self.submit(RequestKind::Manage {
+        self.submit(|reply| RequestKind::Manage {
             operation,
+            deadline: Instant::now() + MANAGEMENT_TIMEOUT,
             cancel,
             reply,
-        })?;
-        self.wait(receiver, Some(Instant::now() + Duration::from_secs(65)))
+        })
     }
     pub fn mkdir(&self, path: String, cancel: Arc<AtomicBool>) -> Result<(), SftpError> {
         self.manage(SftpOperation::CreateDirectory { path }, cancel)
@@ -313,15 +303,13 @@ impl SftpHandle {
         progress: impl Fn(TransferProgress) + Send + 'static,
     ) -> Result<(), SftpError> {
         validate_destination(&remote)?;
-        let (reply, receiver) = flume::bounded(1);
-        self.submit(RequestKind::Upload {
+        self.submit(|reply| RequestKind::Upload {
             local,
             remote,
-            cancel: cancel.clone(),
+            cancel,
             progress: Box::new(progress),
             reply,
-        })?;
-        self.wait(receiver, None)
+        })
     }
     /// Download into a private temporary file and publish without replacing an existing path.
     pub fn download(
@@ -332,21 +320,21 @@ impl SftpHandle {
         progress: impl Fn(TransferProgress) + Send + 'static,
     ) -> Result<(), SftpError> {
         validate_path(&remote)?;
-        let (reply, receiver) = flume::bounded(1);
-        self.submit(RequestKind::Download {
+        self.submit(|reply| RequestKind::Download {
             local,
             remote,
-            cancel: cancel.clone(),
+            cancel,
             progress: Box::new(progress),
             reply,
-        })?;
-        self.wait(receiver, None)
+        })
     }
 }
 
 struct Control<'a> {
     closed: &'a AtomicBool,
     cancel: &'a AtomicBool,
+    deadline: Option<Instant>,
+    submitted: Option<&'a AtomicBool>,
 }
 impl Control<'_> {
     fn check(&self) -> Result<(), SftpError> {
@@ -354,9 +342,20 @@ impl Control<'_> {
             Err(SftpError::Closed)
         } else if self.cancel.load(Ordering::Acquire) {
             Err(SftpError::Cancelled)
+        } else if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Err(SftpError::Timeout)
         } else {
             Ok(())
         }
+    }
+    fn request_deadline(&self) -> tokio::time::Instant {
+        let limit = Instant::now() + REQUEST_TIMEOUT;
+        self.deadline
+            .map_or(limit, |deadline| deadline.min(limit))
+            .into()
     }
     async fn interrupted(&self) -> SftpError {
         loop {
@@ -374,7 +373,7 @@ impl Control<'_> {
         tokio::select! {
             biased;
             error = self.interrupted() => Err(error),
-            result = tokio::time::timeout(REQUEST_TIMEOUT, future) => result.map_err(|_| SftpError::Timeout)?,
+            result = tokio::time::timeout_at(self.request_deadline(), future) => result.map_err(|_| SftpError::Timeout)?,
         }
     }
 }
@@ -444,6 +443,8 @@ pub(crate) async fn serve<H: client::Handler + Send + 'static>(
     let idle = Control {
         closed: &closed,
         cancel: &never_cancel,
+        deadline: None,
+        submitted: None,
     };
     let mut session = None;
     loop {
@@ -452,20 +453,24 @@ pub(crate) async fn serve<H: client::Handler + Send + 'static>(
             _ = idle.interrupted() => break,
             request = requests.recv_async() => match request { Ok(r) => r, Err(_) => break },
         };
-        let setup_cancel = match &request.kind {
+        let (cancel, deadline) = match &request.kind {
+            RequestKind::Manage {
+                cancel, deadline, ..
+            } => (cancel.clone(), Some(*deadline)),
             RequestKind::Resume { cancel, .. }
             | RequestKind::List { cancel, .. }
             | RequestKind::Metadata { cancel, .. }
-            | RequestKind::Manage { cancel, .. }
             | RequestKind::Upload { cancel, .. }
-            | RequestKind::Download { cancel, .. } => cancel.clone(),
+            | RequestKind::Download { cancel, .. } => (cancel.clone(), None),
         };
-        let setup = Control {
+        let control = Control {
             closed: &closed,
-            cancel: &setup_cancel,
+            cancel: &cancel,
+            deadline,
+            submitted: Some(&request.submitted),
         };
         let result = if session.is_none() {
-            match setup.run(open_session(&ssh)).await {
+            match control.run(open_session(&ssh)).await {
                 Ok(value) => {
                     session = Some(value);
                     Ok(())
@@ -475,78 +480,42 @@ pub(crate) async fn serve<H: client::Handler + Send + 'static>(
         } else {
             Ok(())
         };
+        let ready = result.map(|()| session.as_ref().unwrap());
         let completion = match request.kind {
             RequestKind::Resume {
                 job,
                 checkpoints,
-                cancel,
                 progress,
                 reply,
+                ..
             } => {
-                let control = Control {
-                    closed: &closed,
-                    cancel: &cancel,
-                };
-                let result = match result {
-                    Ok(()) => {
-                        resume::transfer(
-                            session.as_ref().unwrap(),
-                            job,
-                            checkpoints,
-                            progress,
-                            &control,
-                        )
-                        .await
+                let result = match ready {
+                    Ok(session) => {
+                        resume::transfer(session, job, checkpoints, progress, &control).await
                     }
                     Err(error) => Err(error),
                 };
                 Completion::Transfer(reply, result)
             }
-            RequestKind::Metadata {
-                path,
-                cancel,
-                reply,
-            } => {
-                let control = Control {
-                    closed: &closed,
-                    cancel: &cancel,
-                };
-                let result = match result {
-                    Ok(()) => metadata(session.as_ref().unwrap(), path, &control).await,
+            RequestKind::Metadata { path, reply, .. } => {
+                let result = match ready {
+                    Ok(session) => metadata(session, path, &control).await,
                     Err(error) => Err(error),
                 };
                 Completion::Metadata(reply, result)
             }
             RequestKind::Manage {
-                operation,
-                cancel,
-                reply,
+                operation, reply, ..
             } => {
-                let control = Control {
-                    closed: &closed,
-                    cancel: &cancel,
-                };
-                let result = match result {
-                    Ok(()) => manage(session.as_ref().unwrap(), operation, &control).await,
+                let result = match ready {
+                    Ok(session) => manage(session, operation, &control).await,
                     Err(error) => Err(error),
                 };
                 Completion::Transfer(reply, result)
             }
-            RequestKind::List {
-                path,
-                cancel,
-                reply,
-            } => {
-                let control = Control {
-                    closed: &closed,
-                    cancel: &cancel,
-                };
-                let result = match result {
-                    Ok(()) => {
-                        control
-                            .run(list(session.as_ref().unwrap(), path, &control))
-                            .await
-                    }
+            RequestKind::List { path, reply, .. } => {
+                let result = match ready {
+                    Ok(session) => control.run(list(session, path, &control)).await,
                     Err(error) => Err(error),
                 };
                 Completion::List(reply, result)
@@ -554,18 +523,12 @@ pub(crate) async fn serve<H: client::Handler + Send + 'static>(
             RequestKind::Upload {
                 local,
                 remote,
-                cancel,
                 progress,
                 reply,
+                ..
             } => {
-                let control = Control {
-                    closed: &closed,
-                    cancel: &cancel,
-                };
-                let result = match result {
-                    Ok(()) => {
-                        upload(session.as_ref().unwrap(), local, remote, progress, &control).await
-                    }
+                let result = match ready {
+                    Ok(session) => upload(session, local, remote, progress, &control).await,
                     Err(error) => Err(error),
                 };
                 Completion::Transfer(reply, result)
@@ -573,18 +536,12 @@ pub(crate) async fn serve<H: client::Handler + Send + 'static>(
             RequestKind::Download {
                 local,
                 remote,
-                cancel,
                 progress,
                 reply,
+                ..
             } => {
-                let control = Control {
-                    closed: &closed,
-                    cancel: &cancel,
-                };
-                let result = match result {
-                    Ok(()) => {
-                        download(session.as_ref().unwrap(), local, remote, progress, &control).await
-                    }
+                let result = match ready {
+                    Ok(session) => download(session, local, remote, progress, &control).await,
                     Err(error) => Err(error),
                 };
                 Completion::Transfer(reply, result)
@@ -816,15 +773,27 @@ fn managed_path(path: &str) -> Result<(), SftpError> {
 }
 
 async fn commit<T>(
+    control: &Control<'_>,
     future: impl Future<Output = Result<T, ProtocolError>>,
 ) -> Result<(), SftpError> {
-    // Once a mutation is sent, await its acknowledgement. Reporting cancellation
-    // after a successful delete/rename would misrepresent the remote state.
-    tokio::time::timeout(REQUEST_TIMEOUT, future)
-        .await
-        .map_err(|_| SftpError::Timeout)?
-        .map_err(protocol_error)
-        .map(|_| ())
+    control.check()?;
+    if let Some(submitted) = control.submitted {
+        submitted.store(true, Ordering::Release);
+    }
+    // Once sent, a local cancel cannot undo the remote mutation. Only an
+    // explicit reply can tell us whether it succeeded or was rejected.
+    match tokio::time::timeout_at(control.request_deadline(), future).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(ProtocolError::Status(status)))
+            if !matches!(
+                status.status_code,
+                StatusCode::NoConnection | StatusCode::ConnectionLost
+            ) =>
+        {
+            Err(protocol_error(ProtocolError::Status(status)))
+        }
+        _ => Err(SftpError::OutcomeUnknown),
+    }
 }
 
 async fn manage(
@@ -838,8 +807,7 @@ async fn manage(
             absent(session, &path, control).await?;
             let mut attrs = FileAttributes::empty();
             attrs.permissions = Some(0o755);
-            control.check()?;
-            commit(session.mkdir(path, attrs)).await
+            commit(control, session.mkdir(path, attrs)).await
         }
         SftpOperation::Rename {
             source,
@@ -849,9 +817,8 @@ async fn manage(
             managed_path(&destination)?;
             metadata(session, source.clone(), control).await?;
             absent(session, &destination, control).await?;
-            control.check()?;
             // SFTP v3 RENAME has no-replace semantics. Do not use posix-rename.
-            commit(session.rename(source, destination)).await
+            commit(control, session.rename(source, destination)).await
         }
         SftpOperation::RemoveFile { path } => {
             managed_path(&path)?;
@@ -859,8 +826,7 @@ async fn manage(
             if !matches!(entry.kind, RemoteEntryKind::File | RemoteEntryKind::Symlink) {
                 return Err(SftpError::NotRegularFile);
             }
-            control.check()?;
-            commit(session.remove(path)).await
+            commit(control, session.remove(path)).await
         }
         SftpOperation::RemoveEmptyDirectory { path } => {
             managed_path(&path)?;
@@ -874,8 +840,7 @@ async fn manage(
             {
                 return Err(SftpError::DirectoryNotEmpty);
             }
-            control.check()?;
-            commit(session.rmdir(path)).await
+            commit(control, session.rmdir(path)).await
         }
         SftpOperation::Chmod { path, permissions } => {
             managed_path(&path)?;
@@ -891,8 +856,7 @@ async fn manage(
             }
             let mut attrs = FileAttributes::empty();
             attrs.permissions = Some(permissions);
-            control.check()?;
-            commit(session.setstat(path, attrs)).await
+            commit(control, session.setstat(path, attrs)).await
         }
     }
 }
@@ -956,18 +920,12 @@ async fn upload(
     .map_err(|_| SftpError::Timeout)?
     .map_err(protocol_error)?
     .handle;
-    let progress = Mutex::new(progress);
+    let mut meter = Meter::new(progress, Some(total));
     let result = async {
         control.check()?;
         let mut count = 0u64;
         let mut buffer = vec![0; CHUNK];
-        report(
-            &progress,
-            TransferProgress {
-                transferred: 0,
-                total: Some(total),
-            },
-        );
+        meter.start_transfer(0);
         loop {
             let length = control
                 .run(async { source.read(&mut buffer).await.map_err(local_error) })
@@ -989,30 +947,20 @@ async fn upload(
             if count > total {
                 return Err(SftpError::FileChanged);
             }
-            report(
-                &progress,
-                TransferProgress {
-                    transferred: count,
-                    total: Some(total),
-                },
-            );
+            meter.record(&buffer[..length], true);
         }
         if count != total {
             return Err(SftpError::FileChanged);
         }
+        meter
+            .verify_local(&mut source, &local, &metadata, control)
+            .await?;
         control
             .run(async { session.close(&handle).await.map_err(protocol_error) })
             .await?;
         absent(session, &remote, control).await?;
         // Standard SFTP v3 RENAME fails if newpath exists. Do not use the overwriting POSIX extension.
-        control.check()?;
-        // Once publication begins, await its acknowledgement even if the user presses Cancel.
-        // Claiming cancellation after a successful rename would be misleading.
-        tokio::time::timeout(REQUEST_TIMEOUT, session.rename(&temporary, &remote))
-            .await
-            .map_err(|_| SftpError::Timeout)?
-            .map_err(protocol_error)?;
-        Ok(())
+        commit(control, session.rename(&temporary, &remote)).await
     }
     .await;
     if result.is_err() {
@@ -1077,7 +1025,6 @@ async fn download(
         })
         .await?
         .handle;
-    let progress = Mutex::new(progress);
     let result = async {
         let current = control
             .run(async { session.fstat(&handle).await.map_err(protocol_error) })
@@ -1088,13 +1035,8 @@ async fn download(
         }
         let total = current.size;
         let mut count = 0u64;
-        report(
-            &progress,
-            TransferProgress {
-                transferred: 0,
-                total,
-            },
-        );
+        let mut meter = Meter::new(progress, total);
+        meter.start_transfer(0);
         loop {
             let data = control
                 .run(async {
@@ -1123,17 +1065,14 @@ async fn download(
             if total.is_some_and(|n| count > n) {
                 return Err(SftpError::FileChanged);
             }
-            report(
-                &progress,
-                TransferProgress {
-                    transferred: count,
-                    total,
-                },
-            );
+            meter.record(&data, true);
         }
         if total.is_some_and(|n| n != count) {
             return Err(SftpError::FileChanged);
         }
+        meter
+            .verify_remote(session, &handle, &remote, &current, control)
+            .await?;
         control
             .run(async { target.flush().await.map_err(local_error) })
             .await?;
@@ -1166,6 +1105,76 @@ async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loss_of_worker_after_publication_is_not_a_retryable_disconnect() {
+        for sent in [false, true] {
+            let (handle, requests, _closed) = channel();
+            let worker = std::thread::spawn(move || {
+                let request = requests.recv().unwrap();
+                request.submitted.store(sent, Ordering::Release);
+                drop(request);
+            });
+            let result = handle.remove_file("/name".into(), Arc::new(AtomicBool::new(false)));
+            worker.join().unwrap();
+            let expected = if sent {
+                SftpError::OutcomeUnknown
+            } else {
+                SftpError::Closed
+            };
+            assert_eq!(result, Err(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn management_deadline_prevents_late_submission_and_distinguishes_missing_ack() {
+        let closed = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let submitted = AtomicBool::new(false);
+        let mut control = Control {
+            closed: &closed,
+            cancel: &cancel,
+            deadline: Some(Instant::now()),
+            submitted: Some(&submitted),
+        };
+        let late = commit::<()>(&control, async {
+            panic!("a timed out request must never be sent")
+        })
+        .await;
+        assert_eq!(late, Err(SftpError::Timeout));
+        assert!(!submitted.load(Ordering::Acquire));
+
+        control.deadline = Some(Instant::now() + Duration::from_millis(50));
+        let pending = commit::<()>(&control, std::future::pending()).await;
+        assert_eq!(pending, Err(SftpError::OutcomeUnknown));
+        assert!(submitted.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_hide_a_server_acknowledgement() {
+        let cancel = AtomicBool::new(false);
+        let closed = AtomicBool::new(false);
+        let submitted = AtomicBool::new(false);
+        let control = Control {
+            closed: &closed,
+            cancel: &cancel,
+            deadline: Some(Instant::now() + MANAGEMENT_TIMEOUT),
+            submitted: Some(&submitted),
+        };
+        assert_eq!(
+            commit(&control, async {
+                cancel.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await,
+            Ok(())
+        );
+        assert!(submitted.load(Ordering::Acquire));
+        assert_eq!(
+            commit(&control, async { Ok(()) }).await,
+            Err(SftpError::Cancelled)
+        );
+    }
+
     #[test]
     fn entry_names_and_remote_destinations_are_unambiguous() {
         for name in [

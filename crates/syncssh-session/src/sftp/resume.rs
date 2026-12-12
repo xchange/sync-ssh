@@ -101,15 +101,13 @@ impl SftpHandle {
         cancel: Arc<AtomicBool>,
         progress: impl Fn(TransferProgress) + Send + 'static,
     ) -> Result<(), SftpError> {
-        let (reply, receiver) = flume::bounded(1);
-        self.submit(RequestKind::Resume {
+        self.submit(|reply| RequestKind::Resume {
             job,
             checkpoints,
             cancel,
             progress: Box::new(progress),
             reply,
-        })?;
-        self.wait(receiver, None)
+        })
     }
 }
 pub(super) async fn transfer(
@@ -164,18 +162,6 @@ async fn remote_read(
             }
         })
         .await
-}
-async fn local_stamp(
-    file: &tokio::fs::File,
-    control: &Control<'_>,
-) -> Result<(u64, SystemTime), SftpError> {
-    let meta = control
-        .run(async { file.metadata().await.map_err(local_error) })
-        .await?;
-    if !meta.is_file() {
-        return Err(SftpError::NotRegularFile);
-    }
-    Ok((meta.len(), meta.modified().map_err(local_error)?))
 }
 fn remote_stamp(attrs: &FileAttributes) -> Result<(u64, u32), SftpError> {
     if kind(attrs) != RemoteEntryKind::File {
@@ -259,7 +245,14 @@ async fn upload_resume(
     let mut source = control
         .run(async { tokio::fs::File::open(local).await.map_err(local_error) })
         .await?;
-    let (size, modified) = local_stamp(&source, control).await?;
+    let metadata = control
+        .run(async { source.metadata().await.map_err(local_error) })
+        .await?;
+    if !metadata.is_file() {
+        return Err(SftpError::NotRegularFile);
+    }
+    let (size, modified) = (metadata.len(), metadata.modified().map_err(local_error)?);
+    let mut meter = Meter::new(progress, Some(size));
     absent(session, remote, control).await?;
     let mut prefix = 0u64;
     let mut old_temporary = None;
@@ -307,6 +300,7 @@ async fn upload_resume(
                 return Err(SftpError::ResumeMismatch);
             }
             let mut count = 0;
+            meter.begin(TransferStage::VerifyPrefix, prefix);
             while count < prefix {
                 let bytes = remote_read(
                     session,
@@ -328,6 +322,7 @@ async fn upload_resume(
                     return Err(SftpError::ResumeMismatch);
                 }
                 count += bytes.len() as u64;
+                meter.record(&bytes, false);
             }
             Ok(())
         }
@@ -346,7 +341,6 @@ async fn upload_resume(
         // Unlinking the old name cannot modify a possible hard-link target.
         let _ = tokio::time::timeout(Duration::from_secs(2), session.remove(old)).await;
     }
-    let progress = Mutex::new(progress);
     let result = async {
         // Rebuild the verified prefix in our fresh exclusively-created file.
         // This is intentionally extra traffic rather than trusting a mutable remote name.
@@ -355,6 +349,9 @@ async fn upload_resume(
             .await
             .map_err(local_error)?;
         let mut count = 0u64;
+        if prefix > 0 {
+            meter.begin(TransferStage::RebuildPrefix, prefix);
+        }
         while count < prefix {
             let length = CHUNK.min((prefix - count) as usize);
             control
@@ -374,14 +371,9 @@ async fn upload_resume(
                 })
                 .await?;
             count += length as u64;
+            meter.record(&buffer[..length], true);
         }
-        report(
-            &progress,
-            TransferProgress {
-                transferred: count,
-                total: Some(size),
-            },
-        );
+        meter.start_transfer(prefix);
         while count < size {
             let length = control
                 .run(async {
@@ -403,17 +395,11 @@ async fn upload_resume(
                 })
                 .await?;
             count += length as u64;
-            report(
-                &progress,
-                TransferProgress {
-                    transferred: count,
-                    total: Some(size),
-                },
-            );
+            meter.record(&buffer[..length], true);
         }
-        if local_stamp(&source, control).await? != (size, modified) {
-            return Err(SftpError::FileChanged);
-        }
+        meter
+            .verify_local(&mut source, local, &metadata, control)
+            .await?;
         let current = control
             .run(async { session.fstat(&handle).await.map_err(protocol_error) })
             .await?
@@ -429,7 +415,7 @@ async fn upload_resume(
         let Some(Checkpoint::Upload { temporary, .. }) = checkpoint.as_ref() else {
             unreachable!()
         };
-        commit(session.rename(temporary, remote)).await
+        commit(control, session.rename(temporary, remote)).await
     }
     .await;
     if result.is_err() {
@@ -521,11 +507,13 @@ async fn download_resume(
     }
     let owned = temporary.clone();
     let size = *size;
-    let modified = *modified;
-    let progress = Mutex::new(progress);
+    let mut meter = Meter::new(progress, Some(size));
     let result = async {
         let mut count = 0u64;
         let mut buffer = vec![0; CHUNK];
+        if prefix > 0 {
+            meter.begin(TransferStage::VerifyPrefix, prefix);
+        }
         while count < prefix {
             let bytes = remote_read(
                 session,
@@ -547,18 +535,13 @@ async fn download_resume(
                 return Err(SftpError::ResumeMismatch);
             }
             count += bytes.len() as u64;
+            meter.record(&bytes, true);
         }
         target
             .seek(std::io::SeekFrom::Start(count))
             .await
             .map_err(local_error)?;
-        report(
-            &progress,
-            TransferProgress {
-                transferred: count,
-                total: Some(size),
-            },
-        );
+        meter.start_transfer(prefix);
         while count < size {
             let bytes = remote_read(
                 session,
@@ -572,21 +555,11 @@ async fn download_resume(
                 .run(async { target.write_all(&bytes).await.map_err(local_error) })
                 .await?;
             count += bytes.len() as u64;
-            report(
-                &progress,
-                TransferProgress {
-                    transferred: count,
-                    total: Some(size),
-                },
-            );
+            meter.record(&bytes, true);
         }
-        let attrs = control
-            .run(async { session.fstat(&handle).await.map_err(protocol_error) })
-            .await?
-            .attrs;
-        if remote_stamp(&attrs)? != (size, modified) {
-            return Err(SftpError::FileChanged);
-        }
+        meter
+            .verify_remote(session, &handle, remote, &current, control)
+            .await?;
         control
             .run(async { target.flush().await.map_err(local_error) })
             .await?;

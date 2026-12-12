@@ -12,7 +12,9 @@ use gpui_terminal::{
     TerminalConfig, TerminalView,
 };
 use std::time::{Duration, Instant};
-use syncssh_session::{SessionGuard, TerminalIo, ZmodemDirection, ZmodemEvent, ZmodemHandle};
+use syncssh_session::{
+    InputStatus, SessionGuard, TerminalIo, ZmodemDirection, ZmodemEvent, ZmodemHandle,
+};
 
 const MAX_PARTICLES: usize = 128;
 const PARTICLE_LIFETIME: Duration = Duration::from_millis(650);
@@ -29,6 +31,28 @@ actions!(
 
 /// The terminal reader has ended; emitted even while this tab is hidden.
 pub struct PaneExited;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputIssue {
+    Busy,
+    TooLarge,
+    Uncertain,
+}
+
+impl InputIssue {
+    fn message(self) -> String {
+        match self {
+            Self::Busy => "发送队列繁忙，本次输入未发送。请等待当前操作完成。".into(),
+            Self::TooLarge => format!(
+                "本次输入未发送。单次粘贴含终端标记最多 {}。",
+                format_bytes(ZmodemHandle::MAX_INPUT_BYTES as u64)
+            ),
+            Self::Uncertain => {
+                "输入发送中断，部分内容可能已送达。请先核对终端，避免重复执行。".into()
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransferPhase {
@@ -101,11 +125,13 @@ pub struct TerminalPane {
     search_summary: SearchSummary,
     exited: bool,
     _zmodem_events: Task<()>,
+    _input_events: Task<()>,
+    input_status: InputStatus,
     zmodem: ZmodemHandle,
     transfer: Option<ZmodemTransfer>,
     show_zmodem_help: bool,
     parent_input_enabled: bool,
-    input_error: bool,
+    input_error: Option<InputIssue>,
     particles: Vec<Particle>,
     effects: Effects,
     palette: UiPalette,
@@ -115,6 +141,10 @@ pub struct TerminalPane {
 }
 
 impl TerminalPane {
+    pub fn cell_width(&self, cx: &App) -> Pixels {
+        self.terminal.read(cx).cell_width()
+    }
+
     pub fn new(
         io: TerminalIo,
         zmodem: ZmodemHandle,
@@ -146,15 +176,16 @@ impl TerminalPane {
             colors: defaults.theme.terminal_colors(),
         };
         let terminal = cx.new(|cx| {
-            TerminalView::new(writer, reader, config, cx).with_resize_callback(move |cols, rows| {
-                resize(
-                    cols.min(u16::MAX as usize) as u16,
-                    rows.min(u16::MAX as usize) as u16,
-                )
-            })
+            TerminalView::new(writer, reader, config, cx)
+                .with_paste_limit(ZmodemHandle::MAX_INPUT_BYTES)
+                .with_resize_callback(move |cols, rows| {
+                    resize(
+                        cols.min(u16::MAX as usize) as u16,
+                        rows.min(u16::MAX as usize) as u16,
+                    )
+                })
         });
         let subscription = cx.subscribe(&terminal, |this, terminal, _: &InputPulse, cx| {
-            this.input_error = false;
             if !this.effects.input {
                 cx.notify();
                 return;
@@ -168,9 +199,34 @@ impl TerminalPane {
             this.burst(origin, 9, EffectSource::Input);
             cx.notify();
         });
-        let error_subscription = cx.subscribe(&terminal, |this, _, _: &InputWriteError, cx| {
-            this.input_error = true;
+        let error_subscription = cx.subscribe(&terminal, |this, _, error: &InputWriteError, cx| {
+            if this.input_error != Some(InputIssue::Uncertain) {
+                this.input_error = Some(match error.0 {
+                    std::io::ErrorKind::InvalidInput => InputIssue::TooLarge,
+                    std::io::ErrorKind::WouldBlock => InputIssue::Busy,
+                    _ => InputIssue::Uncertain,
+                });
+            }
             cx.notify();
+        });
+        let mut inputs = zmodem.subscribe_input();
+        let input_status = *inputs.borrow_and_update();
+        let input_events = cx.spawn(async move |this, cx| {
+            while inputs.changed().await.is_ok() {
+                let status = *inputs.borrow_and_update();
+                if this
+                    .update(cx, |this, cx| {
+                        if status.failures != this.input_status.failures {
+                            this.input_error = Some(InputIssue::Uncertain);
+                        }
+                        this.input_status = status;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
         });
         let exit_subscription = cx.subscribe(&terminal, |this, _, _: &TerminalExited, cx| {
             this.exited = true;
@@ -241,11 +297,13 @@ impl TerminalPane {
             search_summary: SearchSummary::default(),
             exited: false,
             _zmodem_events: zmodem_events,
+            _input_events: input_events,
+            input_status,
             zmodem,
             transfer: None,
             show_zmodem_help: false,
             parent_input_enabled: true,
-            input_error: false,
+            input_error: (input_status.failures > 0).then_some(InputIssue::Uncertain),
             particles: Vec::new(),
             effects: Effects::default(),
             palette: Preferences::default().theme.palette(),
@@ -293,7 +351,8 @@ impl TerminalPane {
 
     fn sync_input_enabled(&mut self, cx: &mut Context<Self>) {
         let enabled = terminal_input_allowed(
-            self.parent_input_enabled && !self.exited && !self.search_focused,
+            // The terminal retains a read-only view of exited sessions.
+            self.parent_input_enabled && !self.search_focused,
             self.transfer.as_ref().is_some_and(ZmodemTransfer::active),
         );
         self.terminal
@@ -302,6 +361,10 @@ impl TerminalPane {
 
     pub fn is_exited(&self) -> bool {
         self.exited
+    }
+
+    pub fn transferring(&self) -> bool {
+        self.zmodem.is_active() || self.transfer.as_ref().is_some_and(ZmodemTransfer::active)
     }
 
     /// The preferred focus target may be the search field while the user has
@@ -508,7 +571,6 @@ impl TerminalPane {
                     error: None,
                 });
                 self.show_zmodem_help = false;
-                self.input_error = false;
             }
             ZmodemEvent::Progress {
                 id,
@@ -888,6 +950,14 @@ impl Render for TerminalPane {
         if !particles.is_empty() || pulse.is_some() {
             window.request_animation_frame();
         }
+        let notice = self.input_error.map(InputIssue::message).or_else(|| {
+            self.input_status.progress.map(|(written, total)| {
+                format!(
+                    "正在写入终端 · {}",
+                    progress_label(written as u64, Some(total as u64))
+                )
+            })
+        });
         let terminal_body = div()
             .relative()
             .w_full()
@@ -897,21 +967,48 @@ impl Render for TerminalPane {
             .overflow_hidden()
             .on_mouse_move(cx.listener(Self::on_pointer))
             .child(self.terminal.clone())
-            .when(
-                self.input_error && self.transfer.is_none() && !self.show_zmodem_help,
-                |element| {
+            .when_some(
+                notice.filter(|_| self.transfer.is_none() && !self.show_zmodem_help),
+                |element, text| {
                     element.child(
                         div()
+                            .occlude()
                             .absolute()
                             .bottom_2()
                             .left_2()
                             .right_2()
                             .p_2()
                             .rounded_md()
-                            .bg(rgb(self.palette.map_color(0x442f20)))
-                            .text_color(rgb(self.palette.map_color(0xffd59c)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .bg(rgb(self.palette.map_color(if self.input_error.is_some() {
+                                0x442f20
+                            } else {
+                                0x152334
+                            })))
+                            .text_color(rgb(self.palette.map_color(
+                                if self.input_error.is_some() {
+                                    0xffd59c
+                                } else {
+                                    0xd5deee
+                                },
+                            )))
                             .text_sm()
-                            .child("输入未完全发送：连接已关闭或发送队列繁忙，请检查终端后重试。"),
+                            .child(div().flex_1().min_w_0().child(text))
+                            .when(self.input_error.is_some(), |row| {
+                                row.child(
+                                    Button::new("dismiss-input-notice")
+                                        .small()
+                                        .ghost()
+                                        .label("知道了")
+                                        .disabled(!self.parent_input_enabled)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.input_error = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                 },
             )

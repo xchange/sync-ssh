@@ -169,7 +169,11 @@ pub async fn list(config: &S3Config) -> Result<Vec<BackupObject>> {
             });
         }
     }
-    snapshots.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    snapshots.sort_by(|a, b| {
+        b.last_modified
+            .cmp(&a.last_modified)
+            .then_with(|| b.key.cmp(&a.key))
+    });
     snapshots.truncate(1000);
     Ok(snapshots)
 }

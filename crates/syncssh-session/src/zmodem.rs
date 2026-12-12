@@ -3,7 +3,9 @@
 mod protocol;
 mod recovery;
 mod writer;
-use writer::{AbortRequest, GateWriter, WriteRequest};
+use tokio::sync::{watch, Semaphore};
+use writer::{AbortRequest, GateWriter, WriteKind, WriteRequest};
+use zeroize::Zeroizing;
 
 use crate::{SessionError, SessionGuard, TerminalIo};
 use flume::{Receiver, Sender};
@@ -23,6 +25,15 @@ const QUEUE: usize = 32;
 const CHOICE_TIMEOUT: Duration = Duration::from_secs(120);
 const ABORT: &[u8] =
     b"\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08";
+
+/// Content-free status of the terminal input writer. Progress counts bytes
+/// handed to the transport, not bytes acknowledged by the remote application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputStatus {
+    pub progress: Option<(usize, usize)>,
+    /// Monotonic so a UI that skips progress updates never misses a failure.
+    pub failures: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZmodemDirection {
@@ -62,6 +73,8 @@ enum Choice {
 
 struct Shared {
     writes: Sender<WriteRequest>,
+    input_budget: Arc<Semaphore>,
+    input_status: watch::Sender<InputStatus>,
     aborts: Sender<AbortRequest>,
     active: AtomicU64,
     epoch: AtomicU64,
@@ -77,6 +90,13 @@ pub struct ZmodemHandle {
 }
 
 impl ZmodemHandle {
+    /// Per-terminal budget, including any bracketed-paste markers and in-flight input.
+    pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+
+    pub fn subscribe_input(&self) -> watch::Receiver<InputStatus> {
+        self.shared.input_status.subscribe()
+    }
+
     pub fn is_active(&self) -> bool {
         self.shared.active.load(Ordering::Acquire) != 0
     }
@@ -127,6 +147,8 @@ pub fn with_zmodem(
     let (abort_tx, abort_rx) = flume::bounded(1);
     let shared = Arc::new(Shared {
         writes: write_tx,
+        input_budget: Arc::new(Semaphore::new(ZmodemHandle::MAX_INPUT_BYTES)),
+        input_status: watch::channel(InputStatus::default()).0,
         aborts: abort_tx,
         active: AtomicU64::new(0),
         epoch: AtomicU64::new(0),
@@ -470,9 +492,8 @@ impl Wire<'_> {
             let (done, ack) = flume::bounded(1);
             let mut request = WriteRequest {
                 epoch: self.id,
-                protocol: true,
-                bytes: chunk.to_vec(),
-                done: Some(done),
+                bytes: Zeroizing::new(chunk.to_vec()),
+                kind: WriteKind::Protocol(done),
             };
             loop {
                 self.check()?;
@@ -564,7 +585,7 @@ impl Detector {
 
 fn initial_header(bytes: &[u8]) -> Option<ZmodemDirection> {
     let mut decoded = [0; 7];
-    for (index, pair) in bytes[4..18].chunks_exact(2).enumerate() {
+    for (index, pair) in bytes[4..18].as_chunks::<2>().0.iter().enumerate() {
         decoded[index] =
             (pair[0] as char).to_digit(16)? as u8 * 16 + (pair[1] as char).to_digit(16)? as u8;
     }
@@ -686,7 +707,10 @@ mod tests {
             event => panic!("unexpected {event:?}"),
         };
         assert!(handle.is_active());
-        io.writer.write_all(b"do not send").unwrap();
+        assert_eq!(
+            io.writer.write_all(b"do not send").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(!captured
             .lock()
             .unwrap()

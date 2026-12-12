@@ -1,6 +1,6 @@
 //! Bounded recursive transfer queues. Run the synchronous facade on a worker.
 use super::*;
-use std::{collections::VecDeque, fs};
+use std::{collections::VecDeque, fs, sync::atomic::AtomicU64};
 
 const MAX_JOBS: usize = 20_000;
 const MAX_DEPTH: usize = 64;
@@ -28,6 +28,7 @@ impl TransferJob {
 pub struct JobResult {
     pub index: usize,
     pub job: TransferJob,
+    pub payload_bytes: u64,
     pub result: Result<(), SftpError>,
 }
 
@@ -51,6 +52,15 @@ pub struct BatchReport {
 }
 
 impl BatchReport {
+    /// A lost acknowledgement requires a directory check before another
+    /// attempt. Do not automatically replay it with ordinary failed jobs.
+    pub fn retryable_jobs(&self) -> Vec<TransferJob> {
+        self.results
+            .iter()
+            .filter(|item| item.result.is_err() && item.result != Err(SftpError::OutcomeUnknown))
+            .map(|item| item.job.clone())
+            .collect()
+    }
     pub fn failed_jobs(&self) -> Vec<TransferJob> {
         self.results
             .iter()
@@ -106,6 +116,7 @@ impl SftpHandle {
                 index,
                 job: job.clone(),
             });
+            let payload = Arc::new(AtomicU64::new(0));
             let result = if cancel.load(Ordering::Acquire) {
                 report.cancelled = true;
                 Err(SftpError::Cancelled)
@@ -122,7 +133,9 @@ impl SftpHandle {
                     checkpoints.clone(),
                     {
                         let progress = progress.clone();
+                        let payload = payload.clone();
                         move |value| {
+                            payload.store(value.payload_bytes, Ordering::Release);
                             progress(BatchProgress::Progress {
                                 index,
                                 progress: value,
@@ -132,7 +145,12 @@ impl SftpHandle {
                 )
             };
             report.cancelled |= matches!(result, Err(SftpError::Cancelled));
-            let result = JobResult { index, job, result };
+            let result = JobResult {
+                index,
+                job,
+                result,
+                payload_bytes: payload.load(Ordering::Acquire),
+            };
             progress(BatchProgress::Finished(result.clone()));
             report.results.push(result);
         }

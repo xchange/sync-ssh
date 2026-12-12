@@ -3,10 +3,10 @@ members = ["crates/syncssh-core", "crates/syncssh-session", "crates/syncssh-app"
 resolver = "2"
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
-rust-version = "1.89"
+rust-version = "1.90"
 
 [profile.dev]
 debug = 0

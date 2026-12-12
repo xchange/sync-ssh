@@ -330,6 +330,7 @@ pub enum SettingsAction {
 }
 
 pub struct SettingsContext {
+    pub vault_label: &'static str,
     pub unlocked: bool,
     pub has_terminal: bool,
     pub has_sftp: bool,
@@ -339,6 +340,7 @@ pub struct SettingsContext {
 }
 
 pub enum SettingsEvent {
+    ShowBackup,
     Apply(Preferences),
     Action(SettingsAction),
     Close,
@@ -415,7 +417,7 @@ pub struct SettingsPane {
     section: SettingsSection,
     focus: FocusHandle,
     focus_end: FocusHandle,
-    backup: Entity<BackupPane>,
+    backup: Option<Entity<BackupPane>>,
     busy: bool,
 }
 
@@ -424,7 +426,6 @@ impl SettingsPane {
     pub fn new(
         preferences: Preferences,
         context: SettingsContext,
-        backup: Entity<BackupPane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -480,14 +481,22 @@ impl SettingsPane {
             section: SettingsSection::default(),
             focus: cx.focus_handle(),
             focus_end: cx.focus_handle(),
-            backup,
+            backup: None,
             busy: false,
         }
     }
 
     pub fn show_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backup.is_none() {
+            cx.emit(SettingsEvent::ShowBackup);
+        }
         self.section = SettingsSection::CloudBackup;
         self.focus.focus(window);
+        cx.notify();
+    }
+
+    pub fn attach_backup(&mut self, pane: Entity<BackupPane>, cx: &mut Context<Self>) {
+        self.backup = Some(pane);
         cx.notify();
     }
 
@@ -498,6 +507,7 @@ impl SettingsPane {
 
     pub fn set_unlocked(&mut self, cx: &mut Context<Self>) {
         self.context.unlocked = true;
+        self.context.vault_label = "凭据库已解锁";
         cx.notify();
     }
 
@@ -527,39 +537,40 @@ impl SettingsPane {
         }
     }
 
+    pub fn read_preferences(&self, cx: &App) -> Result<Preferences> {
+        let value = |key| {
+            self.fields
+                .iter()
+                .find(|f| f.0 == key)
+                .unwrap()
+                .2
+                .read(cx)
+                .value()
+                .trim()
+                .to_string()
+        };
+        let mut preferences = self.draft.clone();
+        preferences.font_family = self
+            .font
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| self.draft.font_family.clone());
+        preferences.fallback_font_family = self
+            .fallback_font
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| self.draft.fallback_font_family.clone());
+        preferences.font_size = value("size").parse().context("请输入有效字号")?;
+        preferences.line_height = value("line").parse().context("请输入有效行高倍数")?;
+        preferences.scrollback = value("history").parse().context("请输入整数历史行数")?;
+        preferences.validate()?;
+        Ok(preferences)
+    }
+
     fn apply(&mut self, cx: &mut Context<Self>) {
-        let result = (|| -> Result<Preferences> {
-            let value = |key| {
-                self.fields
-                    .iter()
-                    .find(|f| f.0 == key)
-                    .unwrap()
-                    .2
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string()
-            };
-            let mut preferences = self.draft.clone();
-            preferences.font_family = self
-                .font
-                .read(cx)
-                .selected_value()
-                .cloned()
-                .unwrap_or_else(|| self.draft.font_family.clone());
-            preferences.fallback_font_family = self
-                .fallback_font
-                .read(cx)
-                .selected_value()
-                .cloned()
-                .unwrap_or_else(|| self.draft.fallback_font_family.clone());
-            preferences.font_size = value("size").parse().context("请输入有效字号")?;
-            preferences.line_height = value("line").parse().context("请输入有效行高倍数")?;
-            preferences.scrollback = value("history").parse().context("请输入整数历史行数")?;
-            preferences.validate()?;
-            Ok(preferences)
-        })();
-        match result {
+        match self.read_preferences(cx) {
             Ok(preferences) => cx.emit(SettingsEvent::Apply(preferences)),
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -861,7 +872,7 @@ impl SettingsPane {
                 if self.context.unlocked {
                     "锁定凭据库"
                 } else {
-                    "解锁凭据库"
+                    "打开凭据库"
                 },
                 true,
             ),
@@ -883,11 +894,7 @@ impl SettingsPane {
             .flex()
             .flex_col()
             .gap_5()
-            .child(div().text_sm().child(if self.context.unlocked {
-                "凭据库已解锁"
-            } else {
-                "凭据库已锁定"
-            }))
+            .child(div().text_sm().child(self.context.vault_label))
             .child(actions)
             .child(
                 div().text_xs().text_color(rgb(palette.muted)).child(
@@ -1014,6 +1021,10 @@ impl Render for SettingsPane {
                     .selected(self.section == section)
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if section == SettingsSection::CloudBackup {
+                            this.show_backup(window, cx);
+                            return;
+                        }
                         this.section = section;
                         this.focus.focus(window);
                         cx.notify();
@@ -1025,7 +1036,10 @@ impl Render for SettingsPane {
             SettingsSection::Terminal => self.terminal_view(cx),
             SettingsSection::CursorEffects => self.cursor_effects_view(cx),
             SettingsSection::Security => self.security_view(cx),
-            SettingsSection::CloudBackup => self.backup.clone().into_any_element(),
+            SettingsSection::CloudBackup => div()
+                .size_full()
+                .children(self.backup.clone())
+                .into_any_element(),
             SettingsSection::Tools => self.tools_view(cx),
             SettingsSection::About => self.about_view(cx),
         };
@@ -1257,7 +1271,6 @@ mod tests {
                 mouse: true,
             },
             sidebar_collapsed: true,
-            ..Preferences::default()
         };
         preferences.save(directory.path()).unwrap();
         assert_eq!(Preferences::load(directory.path()).unwrap(), preferences);

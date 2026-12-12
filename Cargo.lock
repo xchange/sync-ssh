@@ -7202,7 +7202,7 @@ dependencies = [
 
 [[package]]
 name = "sync-ssh"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "directories",
@@ -7237,7 +7237,7 @@ dependencies = [
 
 [[package]]
 name = "syncssh-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -7261,7 +7261,7 @@ dependencies = [
 
 [[package]]
 name = "syncssh-session"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "flume 0.11.1",

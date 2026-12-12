@@ -588,9 +588,11 @@ mod tests {
         let quoted = escape_controls(&all_controls);
         assert_eq!(quoted.len(), all_controls.len() * 2);
         assert!(quoted
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(&all_controls)
-            .all(|(pair, byte)| pair == [0x18, byte ^ 0x40]));
+            .all(|(pair, byte)| *pair == [0x18, byte ^ 0x40]));
     }
 
     #[test]

@@ -251,6 +251,15 @@ fn real_ssh_verifies_key_before_auth_then_supports_password_key_and_resize() {
 
 #[test]
 fn closing_a_pending_connection_cancels_a_stalled_handshake() {
+    check_handshake_cancelled(false);
+}
+
+#[test]
+fn dropping_reconnect_owner_stops_a_stalled_handshake() {
+    check_handshake_cancelled(true);
+}
+
+fn check_handshake_cancelled(drop_owner: bool) {
     // Accept TCP at the kernel level but never send an SSH banner.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let config = SshConfig {
@@ -260,10 +269,15 @@ fn closing_a_pending_connection_cancels_a_stalled_handshake() {
         auth: SshAuth::Password("unused".into()),
     };
     let (cancel_tx, cancel_rx) = flume::bounded(1);
+    let mut owner = Some(cancel_tx);
     let error =
         connect_ssh_with_progress(config, KnownHosts::memory(), 80, 24, cancel_rx, |stage| {
             if stage == SshConnectStage::Handshaking {
-                cancel_tx.send(()).unwrap();
+                if drop_owner {
+                    drop(owner.take());
+                } else {
+                    owner.as_ref().unwrap().send(()).unwrap();
+                }
             }
         })
         .err()

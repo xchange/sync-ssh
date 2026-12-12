@@ -20,3 +20,8 @@ Changes inherited from Aurora Terminal (maintained by SyncSSH):
 - SyncSSH does not register OSC52 clipboard callbacks, so remote output cannot read or overwrite the clipboard.
 
 This is an application-maintained patch, not a claim that upstream provides these features.
+
+SyncSSH 0.1.6 also keeps selection, scrolling and copying available after exit.
+The host can set a byte limit for a complete paste and query the measured cell
+width. Terminal protocol requests are processed when parsing output, including
+while the terminal's tab is hidden.

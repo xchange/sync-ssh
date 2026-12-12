@@ -495,7 +495,7 @@ fn lrzsz_waits_for_file_choices_beyond_initial_handshake_timeout() {
     assert_eq!(upload.finished(upload_id).unwrap().files, 1);
     download.wait_text("SYNCSSH_DELAYED_DOWNLOAD:0");
     upload.wait_text("SYNCSSH_DELAYED_UPLOAD:0");
-    assert_received(&[path.clone()], download_directory.path());
+    assert_received(std::slice::from_ref(&path), download_directory.path());
     assert_received(&[path], upload_directory.path());
     download.assert_shell_usable("DELAYED_DOWNLOAD_SHELL_OK");
     upload.assert_shell_usable("DELAYED_UPLOAD_SHELL_OK");
